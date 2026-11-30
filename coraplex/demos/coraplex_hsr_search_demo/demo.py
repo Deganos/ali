@@ -116,7 +116,8 @@ class SceneFile(PathEnumeration):
 class SearchDemonstration(RobotDemonstration):
     """
     The HSR parks its arm and searches the open surfaces of a room for an object, the
-    nearest first, until it sees the object on one of them, then picks the object up.
+    nearest first, until it sees the object on one of them, then picks the object up if
+    :attr:`picks_up`.
     """
 
     object_name: str = "milk"
@@ -132,6 +133,11 @@ class SearchDemonstration(RobotDemonstration):
     camera_type: type[RobotCamera] = HSRBHeadRGBDCamera
     """
     The camera used by the search and RoboKudo.
+    """
+
+    picks_up: bool = True
+    """
+    Whether the HSR picks the object up once it has found it.
     """
 
     pick_up_free_floor_clearance: float = 0.1
@@ -256,23 +262,31 @@ class SearchDemonstration(RobotDemonstration):
             ),
             camera=camera,
         )
+        steps = [ParkArmsAction(arms=robot.all_arms), self.search]
+        if self.picks_up:
+            steps += [
+                FunctionCall(function=self.print_found_surface),
+                MoveAndPickUpAction.from_graspable_by_closest_grasps(
+                    graspable=searched_object,
+                    arm=arm,
+                    context=context,
+                    free_floor_clearance=self.pick_up_free_floor_clearance,
+                ),
+            ]
         statechart = Statechart(context=context)
-        statechart.add_node(
-            node=Sequence(
-                nodes=[
-                    ParkArmsAction(arms=robot.all_arms),
-                    self.search,
-                    FunctionCall(function=self.print_found_surface),
-                    MoveAndPickUpAction.from_graspable_by_closest_grasps(
-                        graspable=searched_object,
-                        arm=arm,
-                        context=context,
-                        free_floor_clearance=self.pick_up_free_floor_clearance,
-                    ),
-                ]
-            )
-        )
+        statechart.add_node(node=Sequence(nodes=steps))
         return statechart
+
+    @called_positionally
+    def perform_plan(self, world: World) -> None:
+        """
+        Differs from :meth:`~coraplex.demonstrations.RobotDemonstration.perform_plan` in
+        printing the found surface once the plan ended, if the HSR does not pick the
+        object up.
+        """
+        super().perform_plan(world)
+        if not self.picks_up:
+            self.print_found_surface()
 
     def print_found_surface(self) -> None:
         """
