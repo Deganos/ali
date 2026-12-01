@@ -8,21 +8,31 @@ from __future__ import annotations
 # %% Imports
 import json
 import logging
+import re
+import sys
 import threading
 import weakref
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
+from itertools import groupby
 from pathlib import Path
 
 import coraplex
 import mujoco
 import numpy
 from coraplex.robot_plans.generated_commands import (
+    ActionMapper,
+    ActionType,
     DetectedObjectType,
+    FindPersonAction,
     GeneratedCommand,
+    GeneratedPlan,
+    PayloadKey,
     PersonDetection,
+    PlannedAction,
 )
+from cramspeech.inference.plan import PlanAction
 from cramspeech.inference.plan_model import PlanModel
 from cramspeech.microphone import Microphone
 from cramspeech.speech_recognizer import SpeechRecognizer
@@ -35,12 +45,14 @@ from coraplex.plans.executors import (
     PlanExecutor,
     RealRobotPlanExecutor,
 )
+from coraplex.robot_plans.actions.core.navigation import FaceAtAction
 from coraplex.robot_plans.transformation_by_room import RoomVisitPlanner
 from cramph.composites import Sequence
 from cramph.context import ContextExtension, StatechartContext
 from cramph.executor import ExecutorExtension
 from giskardpy.motion_control import MotionControl
 from cramph.statechart import Statechart
+from krrood.patterns.called_positionally import called_positionally
 from krrood.patterns.path_enumeration import PathEnumeration
 from robokudo.analysis_engine_process import AnalysisEngineModule, AnalysisEngineProcess
 from robokudo.io.simulated_camera import RoboKudoSimulatedPerception
@@ -61,15 +73,21 @@ from semantic_digital_twin.collision_checking.gripped_object_rules import (
 )
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
 from semantic_digital_twin.predefined_maps.kitchen_environment import KitchenEnvironment
+from semantic_digital_twin.reasoning.queries import find_objects_room
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.robots.robot_parts import AbstractRobot
+from semantic_digital_twin.semantic_annotations.mixins import HasRootBody
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
+    Bowl,
+    Cereal,
+    Cup,
     Floor,
     Human,
     Milk,
     Room,
+    Spoon,
 )
-from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix
+from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix, Pose
 from semantic_digital_twin.specifications.connections import (
     Connection6DoFSpecification,
 )
@@ -84,7 +102,10 @@ from semantic_digital_twin.specifications.worlds import WorldSpecification
 from semantic_digital_twin.world import World
 from semantic_digital_twin.world_description.connections import FixedConnection
 from semantic_digital_twin.world_description.contact import ContactParameters
-from semantic_digital_twin.world_description.world_entity import Body
+from semantic_digital_twin.world_description.world_entity import (
+    Body,
+    SemanticAnnotation,
+)
 
 # %% Scene vocabulary
 
@@ -100,41 +121,147 @@ class SceneName(StrEnum):
     """The oven tower on one side of the kitchen window."""
 
     SIDEBOARD = "sideboard"
-    """The top of the kitchen island."""
+    """The top of the kitchen island, which the spoon lies on."""
+
+    COFFEE_TABLE = "coffee_table"
+    """The table in the living room, which the bowl stands on."""
+
+    COOKING_TABLE = "cooking_table"
+    """The table in the bedroom, which the cup stands on."""
+
+    DINING_TABLE = "dining_table"
+    """The table in the office, which the cereal stands on."""
 
     KITCHEN = "kitchen"
     """The kitchen, whose floor the person stands on."""
 
+    LIVING_ROOM = "living_room"
+    """The living room, whose floor another person stands on."""
+
     MILK = "milk"
     """The milk carton the robot can pick up."""
 
+    CEREAL = "cereal"
+    """The cereal box in the office."""
+
+    BOWL = "bowl"
+    """The bowl in the living room."""
+
+    CUP = "cup"
+    """The cup in the bedroom."""
+
+    SPOON = "spoon"
+    """The spoon in the kitchen."""
+
     PERSON = "person"
-    """The person the robot can find."""
+    """The person in the kitchen the robot can find."""
 
     HUMAN = "human"
-    """The body of the human model, as its URDF names it."""
+    """The body of the person in the kitchen."""
+
+    LIVING_ROOM_PERSON = "living_room_person"
+    """The person in the living room the robot can find."""
+
+    LIVING_ROOM_HUMAN = "living_room_human"
+    """The body of the person in the living room."""
+
+
+class PersonReference(StrEnum):
+    """The words an instruction and its plans refer to a person with, instead
+    of describing them."""
+
+    INSTRUCTION_GIVER = "me"
+    """The person who gave the instruction."""
+
+    def is_named_in_step(self, *, step: dict[str, str]) -> bool:
+        """
+        :param step: One step of a generated plan.
+        :return: Whether the step acts on, or goes to, the person this word refers to.
+        """
+        return self in (step.get(PayloadKey.PERSON), step.get(PayloadKey.LOCATION))
+
+    def is_spoken_in(self, *, instruction: str) -> bool:
+        """
+        :param instruction: The instruction as it was spoken.
+        :return: Whether the instruction contains this word.
+        """
+        return re.search(rf"\b{self}\b", instruction, re.IGNORECASE) is not None
+
+
+class SpokenText(StrEnum):
+    """The texts of a generated plan that stand for something else the robot
+    says."""
+
+    RESULT = "<result>"
+    """What the robot found out, which it reports to the instruction giver."""
 
 
 class SceneFile(PathEnumeration):
     """The files the added objects are built from, under the coraplex
     resources."""
 
-    MILK = (
-        Path(coraplex.__file__).resolve().parents[2]
-        / "resources"
-        / "objects"
-        / "milk.stl"
-    )
+    OBJECTS = Path(coraplex.__file__).resolve().parents[2] / "resources" / "objects"
+    """The directory of the object models."""
+
+    MILK = OBJECTS / "milk.stl"
     """The mesh of the milk carton."""
 
-    HUMAN = (
-        Path(coraplex.__file__).resolve().parents[2]
-        / "resources"
-        / "objects"
-        / "human"
-        / "human.urdf"
-    )
+    CEREAL = OBJECTS / "breakfast_cereal.stl"
+    """The mesh of the cereal box."""
+
+    BOWL = OBJECTS / "bowl.stl"
+    """The mesh of the bowl."""
+
+    CUP = OBJECTS / "jeroen_cup.stl"
+    """The mesh of the cup."""
+
+    SPOON = OBJECTS / "spoon.stl"
+    """The mesh of the spoon."""
+
+    HUMAN = OBJECTS / "human" / "human.urdf"
     """The rigid human model, whose meshes lie beside it."""
+
+
+# %% Placed objects
+
+
+@dataclass(kw_only=True)
+class PlacedObject:
+    """
+    An object that stands on a piece of furniture, free to be picked up.
+    """
+
+    object_name: SceneName
+    """
+    The name of the object and of its body.
+    """
+
+    annotation_type: type[HasRootBody]
+    """
+    The kind of the object, which is one RoboKudo's object detection can report.
+    """
+
+    mesh_file: SceneFile
+    """
+    The mesh the object is built from.
+    """
+
+    surface_name: SceneName
+    """
+    The body the object stands on.
+    """
+
+    offset_x: float = 0.0
+    """
+    How far from the middle of the surface the object stands along the x-axis of the
+    world, in m.
+    """
+
+    offset_y: float = 0.0
+    """
+    How far from the middle of the surface the object stands along the y-axis of the
+    world, in m.
+    """
 
 
 # %% Simulation
@@ -211,14 +338,15 @@ class SharedRoboKudoSimulatedPerception(RoboKudoSimulatedPerception):
 # %% Demonstration
 
 
-@dataclass
+@dataclass(kw_only=True)
 class GeneratedCommandDemonstration(RobotDemonstration):
     """
     The robot carries out the actions mapped from the generated command of
     :attr:`json_plan`, in the kitchen of
     :class:`~semantic_digital_twin.predefined_maps.kitchen_environment.KitchenEnvironment`
-    with rooms of their kind, a milk carton on its counter top and a person at its
-    kitchen window.
+    with rooms of their kind, a milk carton on its counter top, the
+    :attr:`placed_objects` on its furniture, and a person each at its kitchen window and
+    in its living room.
     """
 
     used_robot: type[AbstractRobot] = HSRB
@@ -247,6 +375,52 @@ class GeneratedCommandDemonstration(RobotDemonstration):
     person_distance_to_window: float = 0.25
     """The gap between the person's back and the front edge of the window sill,
     in m."""
+
+    living_room_person_x: float = 0.6
+    """Where the person in the living room stands along the x-axis of the world,
+    in m."""
+
+    living_room_person_y: float = 2.9
+    """Where the person in the living room stands along the y-axis of the world,
+    in m."""
+
+    placed_objects: list[PlacedObject] = field(
+        default_factory=lambda: [
+            PlacedObject(
+                object_name=SceneName.SPOON,
+                annotation_type=Spoon,
+                mesh_file=SceneFile.SPOON,
+                surface_name=SceneName.SIDEBOARD,
+                offset_y=-0.25,
+            ),
+            PlacedObject(
+                object_name=SceneName.BOWL,
+                annotation_type=Bowl,
+                mesh_file=SceneFile.BOWL,
+                surface_name=SceneName.COFFEE_TABLE,
+            ),
+            PlacedObject(
+                object_name=SceneName.CUP,
+                annotation_type=Cup,
+                mesh_file=SceneFile.CUP,
+                surface_name=SceneName.COOKING_TABLE,
+                offset_x=-0.5,
+                offset_y=-0.2,
+            ),
+            PlacedObject(
+                object_name=SceneName.CEREAL,
+                annotation_type=Cereal,
+                mesh_file=SceneFile.CEREAL,
+                surface_name=SceneName.DINING_TABLE,
+                offset_x=0.2,
+            ),
+        ]
+    )
+    """The objects on the furniture besides the milk."""
+
+    instruction_giver_name: SceneName = SceneName.PERSON
+    """The person who gives the instruction, whom the robot returns to whenever
+    the instruction or a step of its plans says ``me``."""
 
     friction_cone: mujoco.mjtCone = mujoco.mjtCone.mjCONE_ELLIPTIC
     """The friction cone the contacts use; the elliptic cone keeps a held
@@ -277,13 +451,16 @@ class GeneratedCommandDemonstration(RobotDemonstration):
     perception.
     """
 
-    json_plan: str = field(kw_only=True)
+    json_plan: str
     """The plan JSON the plan model wrote for the command the robot carries out."""
 
-    instruction: str = field(kw_only=True)
+    instruction: str
     """The instruction the human spoke, recorded via the NLP pipeline."""
 
     def __post_init__(self) -> None:
+        """
+        Let a physically simulated run perceive through the simulated head camera.
+        """
         if (
             self.analysis_engine is not None
             and self.simulated_perception is None
@@ -352,9 +529,14 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         return world.is_kinematic_structure_entity_in_world_by_name(SceneName.MILK)
 
     def populate_scene(self, world: World) -> None:
-        """Puts the milk on the counter top and the person in front of the kitchen window."""
-        self.place_milk(world)
-        self.place_person(world)
+        """Puts the milk on the counter top, the :attr:`placed_objects` on their
+        furniture, a person in front of the kitchen window and then another one
+        in the living room."""
+        self.place_milk(world=world)
+        for placed_object in self.placed_objects:
+            self.place_object(placed_object=placed_object, world=world)
+        self.place_person(world=world)
+        self.place_living_room_person(world=world)
 
     def start_simulation(self, world: World) -> None:
         """Differs from :meth:`RobotDemonstration.start_simulation` in then
@@ -376,10 +558,15 @@ class GeneratedCommandDemonstration(RobotDemonstration):
 
     def tear_down(self) -> None:
         """
-        Differs from :meth:`RobotDemonstration.tear_down` in first
-        :meth:`wait_until_viewer_closed` and stopping :attr:`started_perception`, if
-        any.
+        Differs from :meth:`RobotDemonstration.tear_down` in first logging the error
+        that ended the run, if any, then :meth:`wait_until_viewer_closed` and stopping
+        :attr:`started_perception`, if any.
         """
+        if sys.exc_info()[0] is not None:
+            logging.getLogger(__name__).error(
+                "The run failed; close the viewer, if it is open, to end it",
+                exc_info=True,
+            )
         self.wait_until_viewer_closed()
         if self.started_perception is not None:
             self.started_perception.stop()
@@ -410,7 +597,7 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         :meth:`~coraplex.robot_plans.transformation_by_room.RoomVisitPlanner.transform_plan_by_rooms`
         orders them into.
         """
-        generated_command = self.map_generated_command(context)
+        generated_command = self.map_generated_command(context=context)
         fallback_room_types = {
             type(room) for room in context.world.get_semantic_annotations_by_type(Room)
         }
@@ -431,16 +618,39 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         )
         return statechart
 
-    def map_generated_command(self, context: StatechartContext) -> GeneratedCommand:
+    def map_generated_command(self, *, context: StatechartContext) -> GeneratedCommand:
         """
         Map :attr:`json_plan` to the actions the robot performs, and log each of them.
+        If only :attr:`instruction` says ``me``, the robot returns to the instruction
+        giver in the end, before it reports a result.
 
         :param context: The context of the plan the command runs in.
         :return: The command with its plans of actions.
         """
-        command = GeneratedCommand.from_json(
-            json.loads(self.json_plan), self.instruction, context
+        plans_of_steps = json.loads(self.json_plan)[PayloadKey.PLANS]
+        command = GeneratedCommand(
+            instruction=self.instruction,
+            plans=[
+                self.map_plan(steps=steps, context=context) for steps in plans_of_steps
+            ],
         )
+        giver = PersonReference.INSTRUCTION_GIVER
+        returns_to_giver = any(
+            giver.is_named_in_step(step=step)
+            for steps in plans_of_steps
+            for step in steps
+        )
+        if (
+            command.plans
+            and giver.is_spoken_in(instruction=self.instruction)
+            and not returns_to_giver
+        ):
+            actions = command.plans[-1].actions
+            reports_result = bool(actions) and actions[-1].text == SpokenText.RESULT
+            actions.insert(
+                len(actions) - int(reports_result),
+                self.return_to_instruction_giver(world=context.world),
+            )
         logger = logging.getLogger(__name__)
         for plan in command.plans:
             for action in plan.actions:
@@ -456,47 +666,175 @@ class GeneratedCommandDemonstration(RobotDemonstration):
                 logger.info("%s", action.action)
         return command
 
-    def place_milk(self, world: World) -> Milk:
+    def map_plan(
+        self, *, steps: list[dict[str, str]], context: StatechartContext
+    ) -> GeneratedPlan:
+        """
+        Consecutive steps that name ``me`` become one return to the instruction giver.
+
+        .. warning:: The robot does not hand over what it is to give them.
+
+        :param steps: The steps of one generated plan.
+        :param context: The context of the plan the steps run in.
+        :return: The plan of the actions the robot performs for the steps.
+        """
+        actions: list[PlannedAction] = []
+        for names_giver, group in groupby(
+            steps,
+            key=lambda step: PersonReference.INSTRUCTION_GIVER.is_named_in_step(
+                step=step
+            ),
+        ):
+            grouped_steps = list(group)
+            if not names_giver:
+                actions.extend(
+                    self.map_steps_without_giver(steps=grouped_steps, context=context)
+                )
+                continue
+            actions.append(self.return_to_instruction_giver(world=context.world))
+            if any(
+                step[PayloadKey.ACTION] == PlanAction.GIVE for step in grouped_steps
+            ):
+                logging.getLogger(__name__).warning(
+                    "Handing over is not supported: the robot only returns to %s",
+                    self.instruction_giver_name,
+                )
+        return GeneratedPlan(actions=actions)
+
+    def map_steps_without_giver(
+        self, *, steps: list[dict[str, str]], context: StatechartContext
+    ) -> list[PlannedAction]:
+        """
+        A step that finds an object the world does not hold, such as ``what``, becomes
+        looking at the place the steps before it went to.
+
+        :param steps: Consecutive steps of a generated plan that do not name ``me``.
+        :param context: The context of the plan the steps run in.
+        :return: The actions the robot performs for the steps.
+        """
+        is_looking = [
+            self.finds_unknown_object(step=step, world=context.world) for step in steps
+        ]
+        mapped_actions = iter(
+            GeneratedPlan.from_json(
+                data=[step for step, looks in zip(steps, is_looking) if not looks],
+                context=context,
+            ).actions
+        )
+        actions: list[PlannedAction] = []
+        place: SemanticAnnotation | None = None
+        for step, looks in zip(steps, is_looking):
+            if not looks:
+                actions.append(next(mapped_actions))
+                place = actions[-1].location or place
+                continue
+            if not isinstance(place, HasRootBody):
+                logging.getLogger(__name__).warning(
+                    "No furniture to look at for %r", step[PayloadKey.OBJECT]
+                )
+                continue
+            logging.getLogger(__name__).warning(
+                "Looking at %s for %r without recognizing objects",
+                place.name,
+                step[PayloadKey.OBJECT],
+            )
+            actions.append(
+                PlannedAction(
+                    action=FaceAtAction(look_target=Pose(reference_frame=place.root)),
+                    location=place,
+                )
+            )
+        return actions
+
+    @staticmethod
+    def finds_unknown_object(*, step: dict[str, str], world: World) -> bool:
+        """
+        :param step: One step of a generated plan.
+        :param world: The world the plan runs in.
+        :return: Whether the step finds an object that no annotation in ``world`` is
+            named like.
+        """
+        return (
+            step[PayloadKey.ACTION] == ActionType.FIND
+            and PayloadKey.OBJECT in step
+            and all(
+                annotation.name.name != step[PayloadKey.OBJECT]
+                for annotation in world.semantic_annotations
+            )
+        )
+
+    def return_to_instruction_giver(self, *, world: World) -> PlannedAction:
+        """
+        :param world: The world holding the instruction giver.
+        :return: Driving to the instruction point in front of the instruction giver,
+            performed in the room they are in.
+        """
+        giver = world.get_semantic_annotation_by_name(self.instruction_giver_name)
+        return PlannedAction(
+            action=FindPersonAction(
+                person=giver, obstacle_clearance=ActionMapper.obstacle_clearance
+            ),
+            location=find_objects_room(giver),
+            person=giver,
+        )
+
+    def place_milk(self, *, world: World) -> HasRootBody:
         """
         :param world: The kitchen.
         :return: A new milk carton standing on the counter top as close to its front edge as it
             can without overhanging, free to be picked up.
         """
-        milk = SemanticAnnotationWithRootSpecification(
-            name=SceneName.MILK,
-            semantic_annotation_type=Milk,
+        milk = self.place_object(
+            placed_object=PlacedObject(
+                object_name=SceneName.MILK,
+                annotation_type=Milk,
+                mesh_file=SceneFile.MILK,
+                surface_name=SceneName.COUNTER_TOP,
+            ),
+            world=world,
+        )
+        self.slide_to_front_edge(
+            body=milk.root,
+            surface=world.get_body_by_name(SceneName.COUNTER_TOP),
+            world=world,
+        )
+        return milk
+
+    def place_object(self, *, placed_object: PlacedObject, world: World) -> HasRootBody:
+        """
+        :param placed_object: The object to place.
+        :param world: The world holding the surface to place it on.
+        :return: The new object standing upright on its surface.
+        """
+        annotation = SemanticAnnotationWithRootSpecification(
+            name=placed_object.object_name,
+            semantic_annotation_type=placed_object.annotation_type,
             root_specification=BodySpecification.mesh(
-                SceneName.MILK,
-                str(SceneFile.MILK),
+                placed_object.object_name,
+                str(placed_object.mesh_file),
                 connection_specification=Connection6DoFSpecification(),
             ),
         ).spawn(world)
-        ContactParameters.create_for_grasped_object().apply_to([milk.root])
-        counter_top = world.get_body_by_name(SceneName.COUNTER_TOP)
-        milk.root.parent_connection.origin = self.centred_standing_pose(
-            milk.root, counter_top, world
+        ContactParameters.create_for_grasped_object().apply_to([annotation.root])
+        world_root_T_object = self.centred_standing_pose(
+            body=annotation.root,
+            surface=world.get_body_by_name(placed_object.surface_name),
+            world=world,
         )
-        self.slide_to_front_edge(milk.root, counter_top, world)
-        return milk
+        world_root_T_object.x += placed_object.offset_x
+        world_root_T_object.y += placed_object.offset_y
+        annotation.root.parent_connection.origin = world_root_T_object
+        return annotation
 
-    def place_person(self, world: World) -> Human:
+    def place_person(self, *, world: World) -> Human:
         """
         :param world: The kitchen.
         :return: A new human standing on the kitchen floor with their back to the
             window wall, :attr:`person_distance_to_window` in front of its sill and
             midway between the oven tower and the sideboard, facing into the kitchen.
-            Nothing in the simulation collides with the human.
         """
-        human_world = URDFParser.from_file(
-            str(SceneFile.HUMAN),
-            path_resolver=SearchPathFileResolver(
-                root_directories=[str(SceneFile.HUMAN.parent)]
-            ),
-        ).create_world()
+        human_world = self.create_human_world(body_name=SceneName.HUMAN)
         kitchen = world.get_semantic_annotation_by_name(SceneName.KITCHEN)
-        floor_height = float(
-            self.centred_standing_pose(human_world.root, kitchen.floor.root, world).z
-        )
         window_wall = self.kitchen_environment.measurements.window_wall
         oven_tower_box = (
             world.get_body_by_name(SceneName.OVEN_TOWER)
@@ -511,25 +849,98 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         human_box = human_world.root.collision.as_bounding_box_collection_in_frame(
             human_world.root
         ).bounding_box()
+        world_root_T_human = self.centred_standing_pose(
+            body=human_world.root, surface=kitchen.floor.root, world=world
+        )
         # The window wall closes the kitchen towards +x, so a yaw of pi turns the
         # human's back (their -x side) to it.
+        return self.add_human(
+            human_world=human_world,
+            person_name=SceneName.PERSON,
+            world_root_T_human=HomogeneousTransformationMatrix.from_xyz_rpy(
+                x=window_wall.sill_front_x
+                - self.person_distance_to_window
+                + human_box.min_x,
+                y=(oven_tower_box.max_y + sideboard_box.min_y) / 2,
+                z=float(world_root_T_human.z),
+                yaw=numpy.pi,
+                reference_frame=world.root,
+            ),
+            world=world,
+        )
+
+    def place_living_room_person(self, *, world: World) -> Human:
+        """
+        :param world: The kitchen with its neighbouring rooms.
+        :return: A new human standing on the living room floor at
+            :attr:`living_room_person_x` and :attr:`living_room_person_y`, facing the
+            middle of the room.
+        """
+        human_world = self.create_human_world(body_name=SceneName.LIVING_ROOM_HUMAN)
+        living_room = world.get_semantic_annotation_by_name(SceneName.LIVING_ROOM)
+        world_root_T_centre = self.centred_standing_pose(
+            body=human_world.root, surface=living_room.floor.root, world=world
+        )
+        # A robot coming from the middle of the room, where it faces along the x-axis,
+        # would stall on the exact half turn towards a human facing along that axis.
+        world_root_T_human = HomogeneousTransformationMatrix.from_xyz_rpy(
+            x=self.living_room_person_x,
+            y=self.living_room_person_y,
+            z=float(world_root_T_centre.z),
+            yaw=numpy.arctan2(
+                float(world_root_T_centre.y) - self.living_room_person_y,
+                float(world_root_T_centre.x) - self.living_room_person_x,
+            ),
+            reference_frame=world.root,
+        )
+        return self.add_human(
+            human_world=human_world,
+            person_name=SceneName.LIVING_ROOM_PERSON,
+            world_root_T_human=world_root_T_human,
+            world=world,
+        )
+
+    @staticmethod
+    def create_human_world(*, body_name: SceneName) -> World:
+        """
+        :param body_name: The name to give the body of the human.
+        :return: A new world holding only the human model.
+        """
+        human_world = URDFParser.from_file(
+            str(SceneFile.HUMAN),
+            path_resolver=SearchPathFileResolver(
+                root_directories=[str(SceneFile.HUMAN.parent)]
+            ),
+        ).create_world()
+        with human_world.modify_world():
+            human_world.root.name = PrefixedName(body_name)
+        return human_world
+
+    @staticmethod
+    def add_human(
+        *,
+        human_world: World,
+        person_name: SceneName,
+        world_root_T_human: HomogeneousTransformationMatrix,
+        world: World,
+    ) -> Human:
+        """
+        :param human_world: The world holding only the human model, which is merged into
+            ``world``.
+        :param person_name: The name of the person.
+        :param world_root_T_human: Where the human stands.
+        :param world: The world to add the human to.
+        :return: The new human, which nothing in the simulation collides with.
+        """
+        human_body = human_world.root
         world.merge_world(
             human_world,
             root_connection=FixedConnection(
                 parent=world.root,
-                child=human_world.root,
-                parent_T_connection_expression=HomogeneousTransformationMatrix.from_xyz_rpy(
-                    x=window_wall.sill_front_x
-                    - self.person_distance_to_window
-                    + human_box.min_x,
-                    y=(oven_tower_box.max_y + sideboard_box.min_y) / 2,
-                    z=floor_height,
-                    yaw=numpy.pi,
-                    reference_frame=world.root,
-                ),
+                child=human_body,
+                parent_T_connection_expression=world_root_T_human,
             ),
         )
-        human_body = world.get_body_by_name(SceneName.HUMAN)
         for geometry in human_body.collision:
             geometry.add_simulator_property(
                 MujocoGeom(
@@ -537,14 +948,14 @@ class GeneratedCommandDemonstration(RobotDemonstration):
                     contact_affinity=ContactCategories.NONE,
                 )
             )
-        person = Human(root=human_body, name=PrefixedName(SceneName.PERSON))
+        person = Human(root=human_body, name=PrefixedName(person_name))
         with world.modify_world():
             world.add_semantic_annotation(person)
         return person
 
     @staticmethod
     def centred_standing_pose(
-        body: Body, surface: Body, world: World
+        *, body: Body, surface: Body, world: World
     ) -> HomogeneousTransformationMatrix:
         """
         :param body: The body to stand, in this world or still in a world of its own.
@@ -567,7 +978,7 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         )
 
     @staticmethod
-    def slide_to_front_edge(body: Body, surface: Body, world: World) -> None:
+    def slide_to_front_edge(*, body: Body, surface: Body, world: World) -> None:
         """Slide ``body``, standing on ``surface``, along the y-axis until its
         side is flush with the edge of ``surface`` facing the origin of the
         world, where the robot starts.
@@ -592,45 +1003,97 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         body.parent_connection.origin = world_root_T_body
 
 
+@dataclass(kw_only=True)
+class InstructionPointDemonstration(GeneratedCommandDemonstration):
+    """
+    The robot first drives to the instruction point in front of the instruction giver,
+    receives its instruction there and only then carries it out.
+    """
+
+    json_plan: str = field(init=False, default="")
+    """The plan JSON :attr:`plan_model` wrote for :attr:`instruction`; empty
+    until the robot received it."""
+
+    instruction: str = field(init=False, default="")
+    """The instruction received at the instruction point; empty before."""
+
+    plan_model: PlanModel
+    """The model that writes the plans for the instruction."""
+
+    written_instruction: str | None = None
+    """The instruction the robot receives at the instruction point, or ``None``
+    to hear it through the microphone there."""
+
+    listening_timeout: float = 30.0
+    """How long to wait for the instruction to be spoken, in seconds."""
+
+    def perform_plan(self, world: World) -> None:
+        """Differs from :meth:`RobotDemonstration.perform_plan` in first driving
+        to the instruction point and receiving the instruction there."""
+        self.execute_statechart(world, self.build_drive_to_instruction_point)
+        self.instruction = self.receive_instruction()
+        self.json_plan = json.dumps(
+            self.plan_model.write_plans(self.instruction).to_json()
+        )
+        logging.getLogger(__name__).info(
+            "Generated plan for %r: %s", self.instruction, self.json_plan
+        )
+        super().perform_plan(world)
+
+    @called_positionally
+    def build_drive_to_instruction_point(
+        self, context: StatechartContext
+    ) -> Statechart:
+        """
+        :param context: The context the drive runs in.
+        :return: Driving to the instruction point.
+        """
+        statechart = Statechart(context=context)
+        drive = self.return_to_instruction_giver(world=context.world)
+        statechart.add_node(node=Sequence(nodes=[drive.action]))
+        return statechart
+
+    def receive_instruction(self) -> str:
+        """
+        :return: :attr:`written_instruction`, or else what the microphone hears.
+        """
+        if self.written_instruction is not None:
+            return self.written_instruction
+        recognizer = SpeechRecognizer(
+            microphone=Microphone(), transcriber=WhisperTranscriber()
+        )
+        logging.getLogger(__name__).info("Speak now")
+        return recognizer.hear_next_utterance(timeout=self.listening_timeout).text
+
+
 def main(
     uses_real_robot: bool = False,
     headless: bool = False,
     perceives: bool = True,
     instruction: str | None = None,
-    plan_model_path: Path = "/home/hanna/SUTURO_Master/nlp_llm/plan-q4.gguf",
+    plan_model_path: Path = Path("/home/hanna/SUTURO_Master/nlp_llm/plan-q4.gguf"),
     listening_timeout: float = 30.0,
 ) -> World:
-    """Run the demonstration.
+    """Run the demonstration, in which the robot receives its instruction at the
+    instruction point.
 
     :param uses_real_robot: Whether the real HSR carries out the command, through the
         Giskard it runs, instead of the HSR simulated in MuJoCo.
     :param headless: Whether the physics runs without a viewer.
     :param perceives: Whether RoboKudo is started and asked to detect the person.
-    :param instruction: The command the robot carries out, or ``None`` to hear it
-        through the microphone.
+    :param instruction: The command the robot receives at the instruction point, or
+        ``None`` to hear it through the microphone there.
     :param plan_model_path: The GGUF file of the model that writes the plans for the
         command.
     :param listening_timeout: How long to wait for the command to be spoken, in
         seconds.
     :return: The world the command was carried out in.
     """
-    logger = logging.getLogger(__name__)
-    plan_model = PlanModel(model_path=plan_model_path)
-    if instruction is None:
-        recognizer = SpeechRecognizer(
-            microphone=Microphone(), transcriber=WhisperTranscriber()
-        )
-        logger.info("Speak now")
-        instruction = recognizer.hear_next_utterance(timeout=listening_timeout).text
-    instruction_plans = plan_model.write_plans(instruction)
-
-    json_plan = json.dumps(instruction_plans.to_json())
-    logger.info("Generated plan for %r: %s", instruction, json_plan)
-
-    return GeneratedCommandDemonstration(
+    return InstructionPointDemonstration(
         headless=headless,
-        json_plan=json_plan,
-        instruction=instruction,
+        plan_model=PlanModel(model_path=plan_model_path),
+        written_instruction=instruction,
+        listening_timeout=listening_timeout,
         executor_type=(
             RealRobotPlanExecutor
             if uses_real_robot

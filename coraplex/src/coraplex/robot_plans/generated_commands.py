@@ -903,11 +903,19 @@ class PlannedAction:
         return None
 
     @classmethod
-    def from_json(cls, data: dict[str, str], context: StatechartContext) -> Self:
+    def from_json(
+        cls,
+        data: dict[str, str],
+        context: StatechartContext,
+        *,
+        room_gone_to: Room | None = None,
+    ) -> Self:
         """
         :param data: One action of a generated plan.
         :param context: The context of the plan the action runs in, whose robot performs
             it in its world.
+        :param room_gone_to: The room the plan sent the robot to before this action, in
+            which a person is searched for if the action names no place.
         :return: The action it describes.
         :raises MissingActionArgument: If the action lacks an argument its kind needs.
         :raises UnmappedActionType: If the robot cannot perform this kind of action.
@@ -936,7 +944,9 @@ class PlannedAction:
         person = (
             None
             if person_description is None
-            else resolver.resolve_person(person_description, location)
+            else resolver.resolve_person(
+                person_description, room_gone_to if location is None else location
+            )
         )
         text = data.get(PayloadKey.TEXT)
 
@@ -974,6 +984,31 @@ class GeneratedPlan:
     """
     The actions in the order the robot performs them.
     """
+
+    @classmethod
+    def from_json(
+        cls, *, data: list[dict[str, str]], context: StatechartContext
+    ) -> Self:
+        """
+        A person is searched for in the room the plan last sent the robot to, unless the
+        step names a place or the plan has since gone to a place or object.
+
+        :param data: The actions of one generated plan.
+        :param context: The context the plan runs in.
+        :return: The plan they describe.
+        """
+        actions: list[PlannedAction] = []
+        room_gone_to: Room | None = None
+        for action_data in data:
+            action = PlannedAction.from_json(
+                action_data, context, room_gone_to=room_gone_to
+            )
+            actions.append(action)
+            if isinstance(action.location, Room) and action.object_annotation is None:
+                room_gone_to = action.location
+            elif action.location is not None or action.object_annotation is not None:
+                room_gone_to = None
+        return cls(actions=actions)
 
     def to_command(
         self, instruction: str, fallback_room_types: set[type[Room]]
@@ -1037,11 +1072,7 @@ class GeneratedCommand:
         return cls(
             instruction=instruction,
             plans=[
-                GeneratedPlan(
-                    actions=[
-                        PlannedAction.from_json(action, context) for action in plan
-                    ]
-                )
+                GeneratedPlan.from_json(data=plan, context=context)
                 for plan in data[PayloadKey.PLANS]
             ],
         )

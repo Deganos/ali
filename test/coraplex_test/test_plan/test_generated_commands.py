@@ -466,6 +466,141 @@ def test_finding_a_person_in_a_world_without_people_raises(
         )
 
 
+# %% Finding the person in the room a plan goes to
+
+
+@pytest.fixture
+def people_in_both_rooms(context: StatechartContext) -> dict[type[Room], Human]:
+    """
+    A person in the kitchen and, added after them, one in the living room.
+    """
+    positions = {Kitchen: (1, 1), LivingRoom: (9.2, 9.2)}
+    with context.world.modify_world():
+        return {
+            room_type: Human.create_with_new_body_in_world(
+                name=f"{room_type.__name__}_visitor",
+                world=context.world,
+                world_root_T_self=HomogeneousTransformationMatrix.from_xyz_rpy(
+                    x=x, y=y
+                ),
+            )
+            for room_type, (x, y) in positions.items()
+        }
+
+
+@pytest.fixture
+def living_room_step() -> dict[str, str]:
+    """
+    A step that drives to the living room.
+    """
+    return {
+        PayloadKey.ACTION: ActionType.NAVIGATE,
+        PayloadKey.LOCATION: "living room",
+    }
+
+
+@pytest.fixture
+def find_person_step() -> dict[str, str]:
+    """
+    A step that finds a person without naming a room.
+    """
+    return {PayloadKey.ACTION: ActionType.FIND, PayloadKey.PERSON: "person"}
+
+
+def test_person_is_found_in_the_room_the_plan_drove_to(
+    context: StatechartContext,
+    people_in_both_rooms: dict[type[Room], Human],
+    living_room_step: dict[str, str],
+    find_person_step: dict[str, str],
+) -> None:
+    """
+    Finding a person without naming a room finds the one in the room the plan drove to,
+    also when the robot speaks in between.
+    """
+    talking = {PayloadKey.ACTION: ActionType.SAY, PayloadKey.TEXT: "Hello"}
+    command = GeneratedCommand.from_json(
+        {PayloadKey.PLANS: [[living_room_step, talking, find_person_step]]},
+        "ask the person in the living room",
+        context,
+    )
+    assert command.plans[0].actions[-1].person is people_in_both_rooms[LivingRoom]
+
+
+def test_person_is_found_in_the_room_the_finding_names(
+    context: StatechartContext,
+    people_in_both_rooms: dict[type[Room], Human],
+    living_room_step: dict[str, str],
+    find_person_step: dict[str, str],
+) -> None:
+    """
+    The room a finding names takes precedence over the one the plan drove to.
+    """
+    find_in_kitchen = {**find_person_step, PayloadKey.LOCATION: "kitchen"}
+    command = GeneratedCommand.from_json(
+        {PayloadKey.PLANS: [[living_room_step, find_in_kitchen]]},
+        "find the person in the kitchen",
+        context,
+    )
+    assert command.plans[0].actions[-1].person is people_in_both_rooms[Kitchen]
+
+
+def test_room_a_plan_drove_to_is_forgotten_once_it_goes_elsewhere(
+    context: StatechartContext,
+    people_in_both_rooms: dict[type[Room], Human],
+    living_room_step: dict[str, str],
+    find_person_step: dict[str, str],
+) -> None:
+    """
+    After the plan went on to a table, the person is searched for in every room.
+    """
+    to_table = {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "table"}
+    command = GeneratedCommand.from_json(
+        {PayloadKey.PLANS: [[living_room_step, to_table, find_person_step]]},
+        "find the person",
+        context,
+    )
+    assert command.plans[0].actions[-1].person is people_in_both_rooms[Kitchen]
+
+
+def test_room_a_plan_drove_to_does_not_affect_the_next_plan(
+    context: StatechartContext,
+    people_in_both_rooms: dict[type[Room], Human],
+    living_room_step: dict[str, str],
+    find_person_step: dict[str, str],
+) -> None:
+    """
+    Each plan of a command searches for people independently of the others.
+    """
+    command = GeneratedCommand.from_json(
+        {PayloadKey.PLANS: [[living_room_step], [find_person_step]]},
+        "go to the living room and find the person",
+        context,
+    )
+    assert command.plans[1].actions[0].person is people_in_both_rooms[Kitchen]
+
+
+def test_no_person_in_the_room_the_plan_drove_to_raises(
+    context: StatechartContext,
+    living_room_step: dict[str, str],
+    find_person_step: dict[str, str],
+) -> None:
+    """
+    A person in another room does not replace one missing in the room the plan drove to.
+    """
+    with context.world.modify_world():
+        Human.create_with_new_body_in_world(
+            name="visitor",
+            world=context.world,
+            world_root_T_self=HomogeneousTransformationMatrix.from_xyz_rpy(x=1, y=1),
+        )
+    with pytest.raises(NoPersonFound):
+        GeneratedCommand.from_json(
+            {PayloadKey.PLANS: [[living_room_step, find_person_step]]},
+            "ask the person in the living room",
+            context,
+        )
+
+
 # %% Finding the object a step names
 
 

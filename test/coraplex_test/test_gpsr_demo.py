@@ -19,7 +19,14 @@ from coraplex.demonstrations import RobotDemonstration
 from coraplex.perception import CameraFrameCapture
 from coraplex.plans.context_extensions import RobotAccess
 from coraplex.plans.executors import RealRobotPlanExecutor
-from coraplex.robot_plans.generated_commands import PersonDetection
+from coraplex.robot_plans.generated_commands import (
+    ActionType,
+    GeneratedCommand,
+    PayloadKey,
+    PersonDetection,
+    WorldReferenceResolver,
+)
+from cramph.context import StatechartContext
 from robokudo.analysis_engine_process import AnalysisEngineProcess
 from robokudo.io.simulated_camera import RoboKudoSimulatedPerception
 from semantic_digital_twin.adapters.multi_sim import MujocoSim
@@ -28,8 +35,18 @@ from semantic_digital_twin.collision_checking.gripped_object_rules import (
     AllowCollisionWithGrippedObjects,
 )
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
+from semantic_digital_twin.reasoning.queries import (
+    find_objects_in_room,
+    find_objects_room,
+)
 from semantic_digital_twin.robots.hsrb import HSRB
-from semantic_digital_twin.semantic_annotations.semantic_annotations import Human
+from semantic_digital_twin.semantic_annotations.mixins import IsPerceivable
+from semantic_digital_twin.semantic_annotations.semantic_annotations import (
+    Floor,
+    Human,
+    LivingRoom,
+    Room,
+)
 from semantic_digital_twin.world import World
 from semantic_digital_twin.world_description.connections import Connection6DoF
 from semantic_digital_twin.world_description.geometry import Box, Scale
@@ -253,6 +270,157 @@ def test_the_person_is_a_human_named_as_the_command_names_them(
         gpsr_demo.SceneName.PERSON
     )
     assert isinstance(person, Human)
+
+
+def test_another_person_stands_in_the_living_room(
+    gpsr_demo: ModuleType, demonstration_world: World
+) -> None:
+    """
+    The only person in the living room is the one added there.
+    """
+    assert find_objects_in_room(Human, LivingRoom, demonstration_world) == [
+        demonstration_world.get_semantic_annotation_by_name(
+            gpsr_demo.SceneName.LIVING_ROOM_PERSON
+        )
+    ]
+
+
+def test_a_person_in_no_named_room_is_the_one_in_the_kitchen(
+    gpsr_demo: ModuleType, demonstration_world: World
+) -> None:
+    """
+    A command that names no room still leads to the person in the kitchen.
+    """
+    person = WorldReferenceResolver(world=demonstration_world).resolve_person(
+        gpsr_demo.SceneName.PERSON, None
+    )
+    assert person is demonstration_world.get_semantic_annotation_by_name(
+        gpsr_demo.SceneName.PERSON
+    )
+
+
+def test_asking_the_person_in_the_living_room_finds_them_there(
+    gpsr_demo: ModuleType, demonstration: RobotDemonstration, demonstration_world: World
+) -> None:
+    """
+    A plan that drives to the living room and then finds a person, the way the plan
+    model writes it, finds the person in the living room.
+    """
+    context = StatechartContext.with_extensions(
+        world=demonstration_world,
+        extensions=demonstration.build_context_extensions(demonstration_world),
+    )
+    plan = [
+        {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "living room"},
+        {PayloadKey.ACTION: ActionType.FIND, PayloadKey.PERSON: "person"},
+    ]
+    command = GeneratedCommand.from_json(
+        {PayloadKey.PLANS: [plan]}, "ask the person in the living room", context
+    )
+    assert command.plans[0].actions[
+        -1
+    ].person is demonstration_world.get_semantic_annotation_by_name(
+        gpsr_demo.SceneName.LIVING_ROOM_PERSON
+    )
+
+
+def test_the_person_in_the_living_room_touches_no_furniture(
+    gpsr_demo: ModuleType, demonstration_world: World
+) -> None:
+    """
+    Nothing but the floor reaches into the space the person in the living room takes up.
+    """
+    root = demonstration_world.root
+    human = demonstration_world.get_body_by_name(gpsr_demo.SceneName.LIVING_ROOM_HUMAN)
+    floors = {
+        floor.root
+        for floor in demonstration_world.get_semantic_annotations_by_type(Floor)
+    }
+    human_box = human.collision.as_bounding_box_collection_in_frame(root).bounding_box()
+    touched = [
+        body
+        for body in demonstration_world.bodies_with_collision
+        if body is not human
+        and body not in floors
+        and human_box.intersection_with(
+            body.collision.as_bounding_box_collection_in_frame(root).bounding_box()
+        )
+        is not None
+    ]
+    assert touched == []
+
+
+def test_every_room_holds_an_object(demonstration_world: World) -> None:
+    """
+    The objects are spread over every room.
+    """
+    rooms_with_objects = {
+        type(find_objects_room(graspable))
+        for graspable in demonstration_world.get_semantic_annotations_by_type(
+            IsPerceivable
+        )
+    }
+    assert rooms_with_objects == {
+        type(room)
+        for room in demonstration_world.get_semantic_annotations_by_type(Room)
+    }
+
+
+def test_objects_are_perceivable_and_stand_on_their_surfaces(
+    demonstration: RobotDemonstration, demonstration_world: World
+) -> None:
+    """
+    Every placed object is of a perceivable kind and stands within its surface.
+    """
+    root = demonstration_world.root
+    assert demonstration.placed_objects
+    for placed_object in demonstration.placed_objects:
+        annotation = demonstration_world.get_semantic_annotation_by_name(
+            placed_object.object_name
+        )
+        assert type(annotation) is placed_object.annotation_type
+        assert isinstance(annotation, IsPerceivable)
+        object_box, surface_box = (
+            body.collision.as_bounding_box_collection_in_frame(root).bounding_box()
+            for body in (
+                annotation.root,
+                demonstration_world.get_body_by_name(placed_object.surface_name),
+            )
+        )
+        assert object_box.min_z == pytest.approx(surface_box.max_z)
+        assert surface_box.min_x <= object_box.min_x
+        assert object_box.max_x <= surface_box.max_x
+        assert surface_box.min_y <= object_box.min_y
+        assert object_box.max_y <= surface_box.max_y
+
+
+def test_objects_stay_where_they_are_in_the_simulation(
+    demonstration: RobotDemonstration,
+) -> None:
+    """
+    The scene can be simulated, and no placed object slides or falls off its surface.
+    """
+    world = demonstration.build_simulated_world()
+    poses = {
+        placed_object.object_name: world.get_body_by_name(
+            placed_object.object_name
+        ).global_pose
+        for placed_object in demonstration.placed_objects
+    }
+    positions_before = {
+        name: (float(pose.x), float(pose.y), float(pose.z))
+        for name, pose in poses.items()
+    }
+    simulation = demonstration.build_simulation(world)
+    simulation.start_stepped_simulation()
+    simulation.step_simulation(timedelta(seconds=1))
+    simulation.stop_simulation()
+
+    for name, position_before in positions_before.items():
+        pose = world.get_body_by_name(name).global_pose
+        assert (float(pose.x), float(pose.y), float(pose.z)) == pytest.approx(
+            position_before, abs=0.03
+        )
 
 
 def test_robot_keeps_clear_of_objects_it_does_not_grip(
