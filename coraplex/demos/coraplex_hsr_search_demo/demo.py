@@ -146,6 +146,12 @@ class SearchDemonstration(RobotDemonstration):
     stands to pick the object up, in meters.
     """
 
+    search_obstacle_clearance: float = 0.25
+    """
+    How much further than its radius the base keeps away from obstacles on its way to
+    and where it stands at each surface it searches, in meters.
+    """
+
     used_robot: type[AbstractRobot] = HSRB
     """
     The HSR used for the demonstration.
@@ -261,6 +267,7 @@ class SearchDemonstration(RobotDemonstration):
                 self.room_name.replace(" ", "_")
             ),
             camera=camera,
+            obstacle_clearance=self.search_obstacle_clearance,
         )
         steps = [ParkArmsAction(arms=robot.all_arms), self.search]
         if self.picks_up:
