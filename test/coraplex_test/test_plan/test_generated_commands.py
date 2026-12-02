@@ -72,7 +72,7 @@ from coraplex.plans.context_extensions import RobotAccess
 from coraplex.robot_plans.transformation_by_room import RoomVisitPlanner
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
 from semantic_digital_twin.reasoning.predicates import OverFloorPlan
-from semantic_digital_twin.reasoning.queries import find_objects_in_room
+from semantic_digital_twin.reasoning.queries import find_objects_in_room, find_room
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.robots.robot_parts import AbstractRobot
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
@@ -291,6 +291,33 @@ def test_navigation_drives_to_a_free_standing_pose_at_each_location(
         )
         target = drive.action._kwargs_["planar_goal_pose"]
         assert numpy.allclose(target.to_np(), Pose2D.from_pose(expected_target).to_np())
+
+
+def test_navigation_to_the_room_the_robot_stands_in_keeps_its_place(
+    context_with_robot: StatechartContext,
+) -> None:
+    """
+    The robot leaves the spot it stands on when it drives, so driving to the room it
+    stands in drives to the spot it already holds, the room's centre.
+    """
+    world = context_with_robot.world
+    [robot] = world.get_semantic_annotations_by_type(HSRB)
+    kitchen_x, kitchen_y = find_room(Kitchen, world)
+    robot.root.parent_connection.origin = HomogeneousTransformationMatrix.from_xyz_rpy(
+        kitchen_x, kitchen_y, 0, reference_frame=world.root
+    )
+    payload = {
+        PayloadKey.PLANS: [
+            [{PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "kitchen"}]
+        ]
+    }
+
+    command = GeneratedCommand.from_json(
+        payload, "go to the kitchen", context_with_robot
+    )
+
+    target = command.plans[0].actions[0].action._kwargs_["planar_goal_pose"]
+    assert (float(target.x), float(target.y)) == pytest.approx((kitchen_x, kitchen_y))
 
 
 def test_finding_an_object_drives_to_the_object(

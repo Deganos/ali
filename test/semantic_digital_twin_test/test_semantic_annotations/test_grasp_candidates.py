@@ -36,6 +36,7 @@ from semantic_digital_twin.grasping.grasp_candidates import GraspCandidate
 from semantic_digital_twin.grasping.grasp_strategies import (
     GraspABar,
     GraspAcrossTheLength,
+    GraspAroundTheMiddle,
     GraspFromAnySide,
     GraspStrategy,
     PinchARim,
@@ -47,6 +48,7 @@ from semantic_digital_twin.semantic_annotations.natural_language import (
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Bowl,
     Cabinet,
+    Cup,
     Dishwasher,
     Floor,
     Handle,
@@ -409,6 +411,64 @@ def test_a_container_without_a_rim_is_pinched_as_far_into_its_rim_depth_as_asked
     assert allowed["height"].simple_sets[-1].upper == pytest.approx(
         1 - rim_fraction.lower * rim_depth_fraction
     )
+
+
+# %% cup grasp poses
+
+
+@pytest.fixture
+def wide_cup() -> Cup:
+    """
+    A cup whose round wall is a tube wider than it is tall, without a rim or handle of
+    its own.
+    """
+    wall = trimesh.creation.annulus(r_min=0.036, r_max=0.04, height=0.07)
+    body = Body(name=PrefixedName("wide_cup", prefix="grasp_candidates"))
+    body.collision = ShapeCollection(
+        [
+            Mesh.from_trimesh(
+                mesh=wall, origin=HomogeneousTransformationMatrix(reference_frame=body)
+            )
+        ],
+        reference_frame=body,
+    )
+    cup = Cup(root=body)
+    world = World()
+    with world.modify_world():
+        world.add_kinematic_structure_entity(body)
+        world.add_semantic_annotation(cup)
+    return cup
+
+
+def test_a_cup_is_grasped_around_its_upright_axis_however_wide_it_is(wide_cup):
+    axis = wide_cup.grasp_axis()
+
+    np.testing.assert_allclose(
+        axis.direction.to_np()[:3], Vector3.Z().to_np()[:3], atol=1e-9
+    )
+
+
+def test_a_cup_is_grasped_from_the_side_at_the_middle_of_its_axis(wide_cup):
+    """
+    Every grasp holds the same point of the axis, so the grasps differ only in the side
+    they approach the cup from, and both the approach and the closing run level.
+    """
+    axis = wide_cup.grasp_axis()
+    position = GraspAroundTheMiddle().position
+    start, end = axis.start.to_np()[:3], axis.end.to_np()[:3]
+
+    grasps = wide_cup.grasp_candidates()
+
+    assert grasps
+    for grasp in grasps:
+        np.testing.assert_allclose(
+            grasp.grasp_pose.to_np()[:3, 3],
+            start + position.lower * (end - start),
+            atol=1e-9,
+        )
+        np.testing.assert_allclose(
+            np.abs(axes_of(grasp.grasp_pose)[:, 2]), [0, 0, 1], atol=1e-9
+        )
 
 
 # %% cutlery grasp poses

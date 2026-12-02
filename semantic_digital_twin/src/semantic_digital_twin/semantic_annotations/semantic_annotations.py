@@ -60,6 +60,7 @@ from semantic_digital_twin.grasping.grasp_candidates import GraspCandidate
 from semantic_digital_twin.grasping.grasp_strategies import (
     GraspABar,
     GraspAcrossTheLength,
+    GraspAroundTheMiddle,
     GraspStrategy,
     PinchARim,
 )
@@ -96,6 +97,8 @@ from semantic_digital_twin.specifications.semantic_annotations import (
 )
 
 if TYPE_CHECKING:
+    from numpy.typing import NDArray
+
     from semantic_digital_twin.robots.robot_parts import AbstractRobot
     from semantic_digital_twin.world import World
     from semantic_digital_twin.world_description.graph_of_convex_sets.boxes import (
@@ -1011,8 +1014,24 @@ class DrinkingContainer(Container, Tableware): ...
 @dataclass(eq=False)
 class Cup(HasHandle, HasRim, DrinkingContainer, IsPerceivable):
     """
-    A cup.
+    A cup, grasped from the side around its middle unless it has a handle or a rim of
+    its own.
     """
+
+    @classproperty
+    def grasp_strategy(cls) -> GraspStrategy:
+        """
+        Unlike :attr:`~semantic_digital_twin.semantic_annotations.mixins.HasRim.grasp_strategy`,
+        grasping the cup from the side around its middle.
+        """
+        return GraspAroundTheMiddle()
+
+    def grasp_axis_direction(self, *, extents: NDArray[np.float64]) -> Vector3:
+        """
+        Unlike :meth:`~semantic_digital_twin.semantic_annotations.mixins.IsGraspable.grasp_axis_direction`,
+        the root body's z-axis, along which the cup stands upright, however wide it is.
+        """
+        return Vector3.Z()
 
 
 @dataclass(eq=False)

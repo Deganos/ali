@@ -600,24 +600,38 @@ def test_a_client_whose_world_does_not_catch_up_reports_it(
     )
 
 
-def test_a_client_catching_up_just_behind_the_running_side_keeps_waiting(
+def test_a_client_catching_up_just_behind_the_running_side_answers(
     exchange: ClientAndRunningStatechart,
 ) -> None:
     """
-    The running side keeps publishing while the client catches up, so each feedback can
-    name a change the client has not applied yet although none of them is lost.
+    The sensors of a real robot change the running side's world on every tick, so each
+    feedback names a change the client has not applied yet; the client answers once it
+    holds the change reported when it began to wait.
     """
-    clock = SteppingClock()
-    exchange.client_world_updates.clock = clock
-    for _ in range(3):
-        exchange.running_side_publications.publish_one_update()
-        assert exchange.let_the_client_answer() == []
-        exchange.let_the_client_catch_up()
-        clock.advance(seconds=exchange.client_world_updates.timeout.total_seconds() / 2)
+    exchange.running_side_publications.publish_one_update()
+    exchange.let_the_client_answer()
+    exchange.let_the_client_catch_up()
+    exchange.running_side_publications.publish_one_update()
 
     [answer] = exchange.let_the_client_answer()
 
     assert answer.node_index == exchange.copy.starting_first.index
+
+
+def test_a_request_joining_while_the_client_catches_up_waits_for_the_latest_change(
+    exchange: ClientAndRunningStatechart,
+) -> None:
+    """
+    A change published before the later node asked may be one its choice reads, a body
+    a node before it attached, say.
+    """
+    exchange.running_side_publications.publish_one_update()
+    exchange.let_the_client_answer()
+    exchange.executor.tick()
+    exchange.let_the_client_catch_up()
+    exchange.running_side_publications.publish_one_update()
+
+    assert exchange.let_the_client_answer() == []
 
 
 def test_a_change_that_never_reaches_the_client_is_reported_while_later_ones_follow(

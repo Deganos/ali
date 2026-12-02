@@ -100,6 +100,8 @@ from semantic_digital_twin.world_description.world_modification import (
 )
 
 if TYPE_CHECKING:
+    from numpy.typing import NDArray
+
     from semantic_digital_twin.grasping.object_relative_grasp import GraspResult
     from semantic_digital_twin.world import World
     from semantic_digital_twin.semantic_annotations.semantic_annotations import (
@@ -538,17 +540,28 @@ class IsGraspable(HasRootBody, Mixin):
         """
         :return: The axis an elongated object is grasped around, in the root body's
             frame: through the centre of the bounding box of :meth:`grasp_surface`,
-            along its longest extent, from its lower to its upper end.
+            along :meth:`grasp_axis_direction`, from one face of the box to the
+            opposite one.
         :raises NoGraspGeometry: If the object has no grasp surface.
         """
         lowest, highest = self.grasp_surface().bounds
-        axis_index = int(np.argmax(highest - lowest))
-        start, end = (lowest + highest) / 2, (lowest + highest) / 2
-        start[axis_index], end[axis_index] = lowest[axis_index], highest[axis_index]
+        extents = highest - lowest
+        root_V_axis = self.grasp_axis_direction(extents=extents).to_np()[:3]
+        half_axis = root_V_axis * float(np.abs(root_V_axis) @ extents) / 2
+        centre = (lowest + highest) / 2
         return LineSegment3(
-            start=Point3.from_iterable(start, reference_frame=self.root),
-            end=Point3.from_iterable(end, reference_frame=self.root),
+            start=Point3.from_iterable(centre - half_axis, reference_frame=self.root),
+            end=Point3.from_iterable(centre + half_axis, reference_frame=self.root),
         )
+
+    def grasp_axis_direction(self, *, extents: NDArray[np.float64]) -> Vector3:
+        """
+        :param extents: The extents of the bounding box of :meth:`grasp_surface` along
+            the root body's x-, y- and z-axis.
+        :return: The axis of the root body that :meth:`grasp_axis` runs along: that of
+            the longest extent.
+        """
+        return (Vector3.X(), Vector3.Y(), Vector3.Z())[int(np.argmax(extents))]
 
     def grasped_part(self) -> IsGraspable:
         """

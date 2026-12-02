@@ -356,7 +356,16 @@ class ChildChoiceClient:
 
     _catching_up: CatchingUpWithGiskard = field(init=False, repr=False)
     """
-    Tells whether the client's world caught up with the changes the feedback reports.
+    Tells whether the client's world caught up with the changes reported by the first
+    feedback that held every request of :attr:`_requests_catching_up_for`.
+    """
+
+    _requests_catching_up_for: set[ChildRequest] = field(
+        default_factory=set, init=False, repr=False
+    )
+    """
+    The unanswered requests of the last feedback, so that a request joining them waits
+    for the changes reported with it.
     """
 
     def __post_init__(self) -> None:
@@ -368,11 +377,10 @@ class ChildChoiceClient:
         :return: A choice for every node waiting for a child that was not answered
             before, and for every node one of these choices answered too, see
             :meth:`_choose`; none while the client's world does not contain the changes
-            the feedback reports. A choice that is still pending is asked for again next
-            time.
-        :raises GiskardWorldUpdateNotReceivedError: If a change the feedback reports
-            does not reach the client's world within the timeout of
-            :attr:`world_updates` while a request waits for an answer.
+            reported by the first feedback that held every unanswered request. A choice
+            that is still pending is asked for again next time.
+        :raises GiskardWorldUpdateNotReceivedError: If these changes do not reach the
+            client's world within the timeout of :attr:`world_updates`.
         """
         requests = [
             request
@@ -381,6 +389,9 @@ class ChildChoiceClient:
         ]
         if not requests:
             return []
+        if not set(requests) <= self._requests_catching_up_for:
+            self._catching_up = CatchingUpWithGiskard(world_updates=self.world_updates)
+        self._requests_catching_up_for = set(requests)
         if not self._catching_up.has_applied_the_changes_reported_in(report=feedback):
             return []
         messages = []

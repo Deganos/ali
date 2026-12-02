@@ -23,6 +23,9 @@ from semantic_digital_twin.collision_checking.collision_rules import (
     AvoidSelfCollisions,
     SelfCollisionMatrixRule,
 )
+from semantic_digital_twin.collision_checking.floor_rules import (
+    AllowCollisionWithFloors,
+)
 from semantic_digital_twin.datastructures.definitions import (
     JointName,
     GripperState,
@@ -637,6 +640,9 @@ class HSRB(AbstractRobot, HasMobileBase[HSRBMobileBase]):
         )
         self._world.collision_manager.add_ignore_collision_rule(
             SelfCollisionMatrixRule.from_collision_srdf(srdf_path, self._world)
+        )
+        self._world.collision_manager.add_ignore_collision_rule(
+            AllowCollisionWithFloors(robot=self)
         )
         self._world.collision_manager.add_default_rule(
             AvoidExternalCollisions(

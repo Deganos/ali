@@ -196,12 +196,10 @@ class ClientWorldUpdates:
 @dataclass(kw_only=True)
 class CatchingUpWithGiskard:
     """
-    The world of a client catching up with the changes Giskard reports to have published
-    while executing a goal.
-
-    Giskard keeps publishing while the client catches up, so a report can name a later
-    change than the one before. The client counts as cut off only when one reported
-    change does not reach its world within :attr:`ClientWorldUpdates.timeout`.
+    The world of a client catching up with the change Giskard reported to have published
+    while executing a goal when the client began to wait, which holds everything published
+    before it however far Giskard has published since. The client counts as cut off if
+    that change does not reach its world within :attr:`ClientWorldUpdates.timeout`.
     """
 
     world_updates: ClientWorldUpdates
@@ -211,8 +209,8 @@ class CatchingUpWithGiskard:
 
     _awaited_position: StreamPosition | None = field(default=None, init=False)
     """
-    The earliest reported change the world has not applied yet, or ``None`` if it
-    applied every reported change.
+    The change reported when the world began to wait, or ``None`` while it does not
+    wait.
     """
 
     _waiting_since: float = field(default=0.0, init=False)
@@ -224,23 +222,25 @@ class CatchingUpWithGiskard:
     def has_applied_the_changes_reported_in(self, *, report: dict[str, Any]) -> bool:
         """
         :param report: A feedback or the result of a goal.
-        :return: Whether the changes Giskard reports to have published while executing
-            the goal reached the world.
-        :raises GiskardWorldUpdateNotReceivedError: If a reported change did not reach
+        :return: Whether the world applied the changes Giskard reported to have published
+            while executing the goal: those of the report the world began to wait with,
+            or of `report` if it does not wait yet.
+        :raises GiskardWorldUpdateNotReceivedError: If the awaited change did not reach
             the world within the timeout.
         """
-        published_position = report.get(MotionStatechartPayloadKey.PUBLISHED_POSITION)
-        synchronizer = self.world_updates.world_synchronizer
-        if published_position is None or synchronizer.has_applied(
-            position=(position := from_json(published_position))
+        if self._awaited_position is None:
+            published_position = report.get(
+                MotionStatechartPayloadKey.PUBLISHED_POSITION
+            )
+            if published_position is None:
+                return True
+            self._awaited_position = from_json(published_position)
+            self._waiting_since = self.world_updates.clock()
+        if self.world_updates.world_synchronizer.has_applied(
+            position=self._awaited_position
         ):
             self._awaited_position = None
             return True
-        if self._awaited_position is None or synchronizer.has_applied(
-            position=self._awaited_position
-        ):
-            self._awaited_position = position
-            self._waiting_since = self.world_updates.clock()
         waited = timedelta(seconds=self.world_updates.clock() - self._waiting_since)
         if waited >= self.world_updates.timeout:
             raise GiskardWorldUpdateNotReceivedError(

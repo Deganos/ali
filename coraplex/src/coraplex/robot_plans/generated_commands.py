@@ -28,7 +28,7 @@ from coraplex.exceptions import (
     ObjectNotInRoom,
     UnmappedActionType,
 )
-from semantic_digital_twin.robots.robot_parts import Arm
+from semantic_digital_twin.robots.robot_parts import AbstractRobot, Arm
 from semantic_digital_twin.semantic_annotations.class_finder import (
     SemanticAnnotationClassFinder,
 )
@@ -411,6 +411,12 @@ class FreeSpaceFinder:
     The world to find the free spots in.
     """
 
+    robot: AbstractRobot | None = None
+    """
+    The robot to stand at the free spots, whose own bodies leave their place with it and
+    so occupy none; ``None`` if no robot stands in :attr:`world`.
+    """
+
     edge_margin: float = 0.05
     """
     The gap, in meters, an object put down on a surface keeps between its footprint and
@@ -425,11 +431,18 @@ class FreeSpaceFinder:
         :raises LocationWithoutBody: If ``location`` is neither a room nor has a body.
         :raises NoFreeStandingPose: If no spot is free.
         """
+        robot_bodies = (
+            () if self.robot is None else tuple(self.robot.bodies_with_collision)
+        )
         if isinstance(location, Room):
-            standing_pose = find_free_space_in_room(type(location), self.world)
+            standing_pose = find_free_space_in_room(
+                type(location), self.world, robot_bodies=robot_bodies
+            )
         elif isinstance(location, HasRootBody):
             standing_pose = find_free_space_next_to(
-                robot_diameter=0.7, semantic_annotation=location
+                robot_diameter=0.7,
+                semantic_annotation=location,
+                robot_bodies=robot_bodies,
             )
         else:
             raise LocationWithoutBody(location=location)
@@ -759,10 +772,13 @@ class ActionMapper:
             raise MissingActionArgument(
                 action=ActionType.NAVIGATE, argument=PayloadKey.LOCATION
             )
+        robot_access = self.context.get_extension(extension_type=RobotAccess)
+        finder = FreeSpaceFinder(
+            world=self.context.world,
+            robot=None if robot_access is None else robot_access.robot,
+        )
         return a(PathPlanningNavigateAction)(
-            planar_goal_pose=Pose2D.from_pose(
-                FreeSpaceFinder(world=self.context.world).standing_pose(location)
-            ),
+            planar_goal_pose=Pose2D.from_pose(finder.standing_pose(location)),
             obstacle_clearance=self.obstacle_clearance,
         )
 
@@ -796,13 +812,14 @@ class ActionMapper:
             raise MissingActionArgument(
                 action=ActionType.PLACE, argument=PayloadKey.LOCATION
             )
-        target_location = FreeSpaceFinder(world=self.context.world).placing_pose(
+        robot = self.context.require_extension(extension_type=RobotAccess).robot
+        target_location = FreeSpaceFinder(
+            world=self.context.world, robot=robot
+        ).placing_pose(
             location_type=location_type,
             location=location,
             placed_object=held_object,
-            robot_position=self.context.require_extension(
-                extension_type=RobotAccess
-            ).robot.root.global_pose.position,
+            robot_position=robot.root.global_pose.position,
         )
         return ManipulationPlanner(
             context=self.context, obstacle_clearance=self.obstacle_clearance

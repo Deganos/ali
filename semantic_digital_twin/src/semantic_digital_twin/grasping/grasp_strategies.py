@@ -232,6 +232,18 @@ class GraspAcrossTheLength(AxialGraspStrategy):
     angle: Bounds[float] = field(default_factory=lambda: Bounds(lower=0.0, upper=0.0))
 
 
+@dataclass(kw_only=True)
+class GraspAroundTheMiddle(AxialGraspStrategy):
+    """
+    Grasp an object around the middle of its axis, from any side about the axis, so an
+    upright object is approached from the side.
+    """
+
+    position: Bounds[float] = field(
+        default_factory=lambda: Bounds(lower=0.5, upper=0.5)
+    )
+
+
 # %% pinching a thin wall
 
 

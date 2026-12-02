@@ -13,7 +13,7 @@ from typing_extensions import Generator, Iterable
 
 from coraplex.datastructures.enums import DetectionTechnique
 from coraplex.datastructures.trajectory import PoseTrajectory
-from coraplex.exceptions import NoFloorBelowRobot
+from coraplex.exceptions import NoFloorBelowRobot, PathEndFarFromFreeSpace
 from coraplex.plans.plan_transformation import PlanRewriting
 from coraplex.robot_plans.actions.base import Action
 from coraplex.robot_plans.actions.composite.carrying import CarryAction
@@ -90,7 +90,7 @@ from krrood_spatial_math.spatial_types import (
     Quaternion,
     Vector3,
 )
-from krrood_spatial_math.spatial_types import Pose, Pose2D
+from krrood_spatial_math.spatial_types import Point2, Pose, Pose2D
 from krrood_spatial_math.testing.orientation_comparison import (
     assert_same_axis_angle,
     assert_same_orientation,
@@ -946,6 +946,101 @@ def test_gcs_navigation_plans_from_the_given_start(multiple_robot_apartment_cont
     assert (float(first_waypoint.x), float(first_waypoint.y)) == pytest.approx(
         (float(start.x), float(start.y))
     )
+
+
+def point_beside_the_milk_counter(
+    world: World, robot: AbstractRobot, depth: float = 0.05
+) -> Point2:
+    """
+    :param depth: How much closer to the counter the point lies than the base keeps
+        from obstacles, in m.
+    :return: A point in front of the counter the milk stands on, closer to it than the
+        base of ``robot`` keeps from obstacles, such as where the robot stands to grasp.
+    """
+    free_space = world.get_semantic_annotation_by_name(
+        "apartment_floor"
+    ).navigable_space(robot=robot, margin=PathPlanningNavigateAction.obstacle_clearance)
+    milk = Point2.from_pose(world.get_body_by_name("milk.stl").global_pose)
+    free_point = world.transform(free_space.nearest_free_point(point=milk), world.root)
+    towards_milk = milk.to_np()[:2] - free_point.to_np()[:2]
+    beside = free_point.to_np()[:2] + depth * towards_milk / np.linalg.norm(
+        towards_milk
+    )
+    return Point2(*beside, reference_frame=world.root)
+
+
+def test_gcs_navigation_reaches_a_target_at_the_furniture_from_the_nearest_free_point(
+    multiple_robot_apartment_context,
+):
+    """
+    A target closer to the furniture than the base keeps from it, such as where the
+    robot stands to grasp, is reached straight from the free point nearest to it.
+    """
+    world, robot, extensions = multiple_robot_apartment_context
+    target = point_beside_the_milk_counter(world, robot)
+    action = PathPlanningNavigateAction(
+        planar_goal_pose=Pose2D(target, reference_frame=world.root)
+    )
+    attach_to_statechart(action, extensions)
+    free_space = action._floor.navigable_space(
+        robot=robot, margin=action.obstacle_clearance
+    )
+
+    *_, nearest_free_waypoint, target_waypoint = action._waypoints()
+
+    assert world.transform(target_waypoint, world.root).to_np()[:2] == pytest.approx(
+        target.to_np()[:2]
+    )
+    assert nearest_free_waypoint.to_np()[:2] == pytest.approx(
+        free_space.nearest_free_point(point=target).to_np()[:2]
+    )
+
+
+def test_gcs_navigation_leaves_a_start_at_the_furniture_through_the_nearest_free_point(
+    multiple_robot_apartment_context,
+):
+    """
+    A start closer to the furniture than the base keeps from it, such as where the robot
+    stood to grasp, is left straight towards the free point nearest to it.
+    """
+    world, robot, extensions = multiple_robot_apartment_context
+    start = point_beside_the_milk_counter(world, robot)
+    action = PathPlanningNavigateAction(
+        start=Pose2D(start, reference_frame=world.root),
+        planar_goal_pose=Pose2D.from_pose(robot.root.global_pose),
+    )
+    attach_to_statechart(action, extensions)
+    free_space = action._floor.navigable_space(
+        robot=robot, margin=action.obstacle_clearance
+    )
+
+    start_waypoint, nearest_free_waypoint, *_ = action._waypoints()
+
+    assert world.transform(start_waypoint, world.root).to_np()[:2] == pytest.approx(
+        start.to_np()[:2]
+    )
+    assert nearest_free_waypoint.to_np()[:2] == pytest.approx(
+        free_space.nearest_free_point(point=start).to_np()[:2]
+    )
+
+
+def test_gcs_navigation_refuses_a_target_deep_inside_the_furniture(
+    hsr_apartment_context,
+):
+    """
+    A target further inside the furniture than the base keeps from it may lie behind an
+    obstacle, so the robot is not sent there in a straight line.
+    """
+    world, robot, extensions = hsr_apartment_context
+    countertop = world.get_body_by_name("island_countertop").global_pose
+    action = PathPlanningNavigateAction(
+        planar_goal_pose=Pose2D.from_xy_yaw(
+            x=float(countertop.x), y=float(countertop.y), reference_frame=world.root
+        )
+    )
+
+    with pytest.raises(PathEndFarFromFreeSpace):
+        attach_to_statechart(action, extensions)
 
 
 def test_gcs_navigation_plans_on_the_floor_the_robot_stands_on(

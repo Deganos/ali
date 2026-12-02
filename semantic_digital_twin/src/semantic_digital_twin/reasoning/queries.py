@@ -249,6 +249,8 @@ def find_free_space_in_room(
     radius_step: float = 0.1,
     maximum_radius: float = 3.0,
     preferred_point: Pose | None = None,
+    *,
+    robot_bodies: tuple[Body, ...] = (),
 ) -> Pose | None:
     """
     Finds the place nearest to the pose :func:`find_room` gives for a room where a robot
@@ -262,6 +264,8 @@ def find_free_space_in_room(
     :param radius_step: See :attr:`GrowingCircleSearch.radius_step`.
     :param maximum_radius: See :attr:`GrowingCircleSearch.maximum_radius`.
     :param preferred_point: See :attr:`GrowingCircleSearch.preferred_point`.
+    :param robot_bodies: The bodies of the robot that is to stand there, which leave
+        their place with it and so occupy none.
     :return: The pose of the robot's base on the floor, or None if no place within the
         maximum radius is free.
     """
@@ -280,6 +284,7 @@ def find_free_space_in_room(
         world,
         robot_diameter,
         robot_height,
+        robot_bodies,
     )
     if free_center is None:
         return None
@@ -295,6 +300,8 @@ def find_free_space_next_to(
     radius_step: float = 0.1,
     maximum_radius: float = 3.0,
     preferred_point: Pose | None = None,
+    *,
+    robot_bodies: tuple[Body, ...] = (),
 ) -> Pose | None:
     """
     Finds the place nearest to a semantic annotation where a robot fits without touching
@@ -307,6 +314,8 @@ def find_free_space_next_to(
     :param radius_step: See :attr:`GrowingCircleSearch.radius_step`.
     :param maximum_radius: See :attr:`GrowingCircleSearch.maximum_radius`.
     :param preferred_point: See :attr:`GrowingCircleSearch.preferred_point`.
+    :param robot_bodies: The bodies of the robot that is to stand there, which leave
+        their place with it and so occupy none.
     :return: The pose of the robot's base on the floor, or None if no place within the
         maximum radius is free.
     """
@@ -326,6 +335,7 @@ def find_free_space_next_to(
         world,
         robot_diameter,
         robot_height,
+        robot_bodies,
     )
     if free_center is None:
         return None
@@ -345,6 +355,7 @@ def _nearest_free_robot_center(
     world: World,
     robot_diameter: float,
     robot_height: float,
+    robot_bodies: tuple[Body, ...],
 ) -> Pose | None:
     """
     :param search: The poses to try, in the order to try them.
@@ -352,6 +363,7 @@ def _nearest_free_robot_center(
     :param world: The world whose bodies the robot must not touch.
     :param robot_diameter: The diameter of the robot's footprint, in m.
     :param robot_height: The height of the robot, in m.
+    :param robot_bodies: The bodies of the robot, which it may stand in.
     :return: The first pose of the search at which a robot centred there touches
         nothing but the floor, or None if there is none.
     """
@@ -382,7 +394,7 @@ def _nearest_free_robot_center(
                 box=robot_box,
                 pose=robot_center,
                 world=world,
-                allowed_bodies=floor_bodies,
+                allowed_bodies=[*floor_bodies, *robot_bodies],
             )
         )
     )

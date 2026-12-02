@@ -44,7 +44,10 @@ from coraplex.plans.underspecified import (
 )
 from krrood.entity_query_language.query.match import Match
 from coraplex.robot_plans.actions.base import SequentialAction
-from coraplex.robot_plans.actions.core.navigation import NavigateAction
+from coraplex.robot_plans.actions.core.navigation import (
+    NavigateAction,
+    PathPlanningNavigateAction,
+)
 from coraplex.robot_plans.actions.core.pick_up import PickUpAction, ReachAction
 from cramph.visualization import RvizVisualization
 from giskardpy.motion_statechart.monitors.overwrite_state_monitors import SetOdometry
@@ -928,6 +931,30 @@ def test_a_trial_puts_a_differentially_driven_base_at_its_goal(
     trial_executor.prepare(statechart_of(trial_executor, navigation))
 
     assert type(navigation.goal) is SetOdometry
+    trial.discard()
+
+
+def test_a_trial_plans_the_path_to_a_goal_given_in_the_world_it_copies(
+    hsr_apartment_context,
+) -> None:
+    """
+    A candidate grounded in the world is tried in a copy of it, whose floor may gain the
+    surface the path is laid out on before the world does.
+    """
+    world, robot, extensions = hsr_apartment_context
+    trial = ActionTrial(
+        executor=simulated_executor(extensions),
+        trial_executor_type=KinematicallySimulatedPlanExecutor,
+    )
+    copied = trial._copy()
+    trial_executor = trial._trial_executor(copied)
+    goal = Pose2D.from_xy_yaw(x=5, y=1, reference_frame=world.root)
+    navigation = PathPlanningNavigateAction(planar_goal_pose=goal)
+
+    trial_executor.prepare(statechart_of(trial_executor, navigation))
+
+    last_waypoint = copied.transform(navigation._waypoints()[-1], copied.root)
+    assert last_waypoint.to_np()[:2] == pytest.approx(goal.position.to_np()[:2])
     trial.discard()
 
 

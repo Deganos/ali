@@ -27,6 +27,7 @@ from coraplex.robot_plans.generated_commands import (
     WorldReferenceResolver,
 )
 from cramph.context import StatechartContext
+from krrood.adapters.json_serializer import from_json, to_json
 from robokudo.analysis_engine_process import AnalysisEngineProcess
 from robokudo.io.simulated_camera import RoboKudoSimulatedPerception
 from semantic_digital_twin.adapters.multi_sim import MujocoSim
@@ -270,6 +271,24 @@ def test_the_person_is_a_human_named_as_the_command_names_them(
         gpsr_demo.SceneName.PERSON
     )
     assert isinstance(person, Human)
+
+
+def test_every_name_in_the_scene_is_read_back_without_the_demonstration(
+    demonstration_world: World,
+) -> None:
+    """
+    A process that cannot import the demonstration, such as Giskard's, reads back from
+    JSON the name of every part and semantic annotation of the scene.
+    """
+    names = [
+        entity.name
+        for entity in [
+            *demonstration_world.kinematic_structure_entities,
+            *demonstration_world.semantic_annotations,
+        ]
+    ]
+
+    assert [from_json(to_json(name)) for name in names] == names
 
 
 def test_another_person_stands_in_the_living_room(

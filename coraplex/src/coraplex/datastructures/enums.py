@@ -241,7 +241,19 @@ class SpeechTopic(StrEnum):
     The ROS topics the robot's speech goes through.
     """
 
-    TEXT_TO_SAY = "/tts_text"
+    TEXT_TO_SAY = "/talk_request"
     """
-    The robot's text-to-speech node says every ``std_msgs/String`` sent on it out loud.
+    The HSR's speech engine says every :attr:`SpeechMessageType.VOICE` sent on it out
+    loud.
+    """
+
+
+class SpeechMessageType(StrEnum):
+    """
+    The ROS message types the robot's speech goes through.
+    """
+
+    VOICE = "tmc_voice_msgs/msg/Voice"
+    """
+    A sentence and its language, provided by the ROS workspace of the HSR.
     """

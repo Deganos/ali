@@ -10,7 +10,11 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from coraplex.exceptions import NoFloorBelowRobot, NotOnASingleLevelException
+from coraplex.exceptions import (
+    NoFloorBelowRobot,
+    NotOnASingleLevelException,
+    PathEndFarFromFreeSpace,
+)
 from cramph.node import StatechartNode
 from coraplex.robot_plans.actions.base import (
     Action,
@@ -56,6 +60,12 @@ from semantic_digital_twin.world_description.graph_of_convex_sets.adjoining impo
     AdjoiningFreeSpaces,
     PlaceInFreeSpace,
 )
+from typing_extensions import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from semantic_digital_twin.world_description.graph_of_convex_sets.boxes import (
+        PlanarGraphOfBoundingBoxes,
+    )
 
 # %% driving the base
 
@@ -173,7 +183,10 @@ class PathPlanningNavigateAction(
 ):
     """
     Navigates the robot to a pose around the known furniture and walls, through the
-    free space of the floors of its storey, so also into rooms other than its own.
+    free space of the floors of its storey, so also into rooms other than its own. A
+    start or target closer to an obstacle than the base keeps from it is left or reached
+    in a straight line from the free point nearest to it, if it lies no further from
+    that point than the base keeps from obstacles.
 
     .. note:: Obstacles added during navigation are not avoided.
     """
@@ -320,6 +333,8 @@ class PathPlanningNavigateAction(
         :return: The path, beginning at :attr:`start` and ending at the target's
             position, each waypoint in the frame of the free space above the floor it
             lies on.
+        :raises PathEndFarFromFreeSpace: If the start or the target lies too deep among
+            the obstacles to be reached in a straight line from the free space.
         """
         start_floor = self._floor
         target_position = self.world.transform(
@@ -339,18 +354,73 @@ class PathPlanningNavigateAction(
             floor.navigable_space(robot=self.robot, margin=self.obstacle_clearance)
             for floor in floors
         ]
-        return AdjoiningFreeSpaces(
+        start_free_space = free_spaces[floors.index(start_floor)]
+        target_free_space = free_spaces[floors.index(target_floor)]
+        start_free_point = start_free_space.nearest_free_point(
+            point=self._start_position
+        )
+        target_free_point = target_free_space.nearest_free_point(point=target_position)
+        free_path = AdjoiningFreeSpaces(
             world=self.world, free_spaces=free_spaces
         ).path_from_to(
             start=PlaceInFreeSpace(
-                free_space=free_spaces[floors.index(start_floor)],
-                position=self._start_position,
+                free_space=start_free_space, position=start_free_point
             ),
             goal=PlaceInFreeSpace(
-                free_space=free_spaces[floors.index(target_floor)],
-                position=target_position,
+                free_space=target_free_space, position=target_free_point
             ),
         )
+        return [
+            *self._points_outside_free_space(
+                free_space=start_free_space,
+                point=self._start_position,
+                nearest_free_point=start_free_point,
+            ),
+            *free_path,
+            *self._points_outside_free_space(
+                free_space=target_free_space,
+                point=target_position,
+                nearest_free_point=target_free_point,
+            ),
+        ]
+
+    def _points_outside_free_space(
+        self,
+        *,
+        free_space: PlanarGraphOfBoundingBoxes,
+        point: Point2,
+        nearest_free_point: Point2,
+    ) -> list[Point2]:
+        """
+        :param free_space: The free space a path through it ends in.
+        :param point: Where the path really ends.
+        :param nearest_free_point: The point of ``free_space`` nearest ``point``.
+        :return: ``point`` in the frame of ``free_space`` if it lies outside that free
+            space, so the path is extended to it in a straight line; nothing if it lies
+            inside.
+        :raises PathEndFarFromFreeSpace: If ``point`` lies further from ``free_space``
+            than the base keeps from obstacles, so an obstacle may block that line.
+        """
+        point_in_free_space = free_space.world.transform(
+            point, free_space.search_space.reference_frame
+        )
+        if free_space.is_free(point=point_in_free_space):
+            return []
+        distance_from_free_space = float(
+            np.linalg.norm(
+                point_in_free_space.to_np()[:2] - nearest_free_point.to_np()[:2]
+            )
+        )
+        distance_kept_from_obstacles = (
+            self.robot.mobile_base.base_radius + self.obstacle_clearance
+        )
+        if distance_from_free_space > distance_kept_from_obstacles:
+            raise PathEndFarFromFreeSpace(
+                point=point_in_free_space,
+                distance_from_free_space=distance_from_free_space,
+                distance_kept_from_obstacles=distance_kept_from_obstacles,
+            )
+        return [point_in_free_space]
 
 
 @dataclass(eq=False, repr=False, kw_only=True)

@@ -112,7 +112,12 @@ from semantic_digital_twin.world_description.world_entity import (
 
 class SceneName(StrEnum):
     """The names of the scene's parts, as the kitchen and the generated command
-    call them."""
+    call them.
+
+    .. warning:: Name a part of the world with a member's :attr:`value`: a process
+        that cannot import this demonstration, such as Giskard's, cannot read a
+        member back.
+    """
 
     COUNTER_TOP = "counter_top"
     """The counter top the milk stands on."""
@@ -806,11 +811,12 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         :param world: The world holding the surface to place it on.
         :return: The new object standing upright on its surface.
         """
+        object_name = placed_object.object_name.value
         annotation = SemanticAnnotationWithRootSpecification(
-            name=placed_object.object_name,
+            name=object_name,
             semantic_annotation_type=placed_object.annotation_type,
             root_specification=BodySpecification.mesh(
-                placed_object.object_name,
+                object_name,
                 str(placed_object.mesh_file),
                 connection_specification=Connection6DoFSpecification(),
             ),
@@ -913,7 +919,7 @@ class GeneratedCommandDemonstration(RobotDemonstration):
             ),
         ).create_world()
         with human_world.modify_world():
-            human_world.root.name = PrefixedName(body_name)
+            human_world.root.name = PrefixedName(body_name.value)
         return human_world
 
     @staticmethod
@@ -948,7 +954,7 @@ class GeneratedCommandDemonstration(RobotDemonstration):
                     contact_affinity=ContactCategories.NONE,
                 )
             )
-        person = Human(root=human_body, name=PrefixedName(person_name))
+        person = Human(root=human_body, name=PrefixedName(person_name.value))
         with world.modify_world():
             world.add_semantic_annotation(person)
         return person
@@ -1067,11 +1073,11 @@ class InstructionPointDemonstration(GeneratedCommandDemonstration):
 
 
 def main(
-    uses_real_robot: bool = False,
+    uses_real_robot: bool = True,
     headless: bool = False,
     perceives: bool = True,
     instruction: str | None = None,
-    plan_model_path: Path = Path("/home/hanna/SUTURO_Master/nlp_llm/plan-q4.gguf"),
+    plan_model_path: Path = Path("/home/suturo/Downloads/plan-q4.gguf"),
     listening_timeout: float = 30.0,
 ) -> World:
     """Run the demonstration, in which the robot receives its instruction at the
@@ -1094,6 +1100,7 @@ def main(
         plan_model=PlanModel(model_path=plan_model_path),
         written_instruction=instruction,
         listening_timeout=listening_timeout,
+        instruction_giver_name=SceneName.LIVING_ROOM_PERSON,
         executor_type=(
             RealRobotPlanExecutor
             if uses_real_robot

@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from coraplex.robot_plans.generated_commands import ActionType, PayloadKey
     from coraplex.robot_plans.task_definitions import Command
     from cramph.node import StatechartNode
-    from krrood_spatial_math.spatial_types import Pose
+    from krrood_spatial_math.spatial_types import Point2, Pose
     from semantic_digital_twin.robots.robot_parts import AbstractRobot, Arm, EndEffector
     from semantic_digital_twin.semantic_annotations.mixins import (
         HasRootBody,
@@ -394,6 +394,43 @@ class NoFloorBelowRobot(DataclassException):
         return (
             "annotate the surface the robot drives on as a Floor, or move the robot "
             "onto one that is already annotated."
+        )
+
+
+@dataclass(kw_only=True)
+class PathEndFarFromFreeSpace(DataclassException):
+    """
+    Raised when the start or the target of a planned path lies so deep among the
+    obstacles that a straight line from the free space to it may cross one.
+    """
+
+    point: Point2
+    """
+    The start or target of the path.
+    """
+
+    distance_from_free_space: float
+    """
+    How far, in m, the point lies from the nearest point the base can drive to.
+    """
+
+    distance_kept_from_obstacles: float
+    """
+    How far, in m, the base keeps its centre from obstacles, which is how far the point
+    may lie from the free space.
+    """
+
+    def error_message(self) -> str:
+        return (
+            f"The point {self.point} lies {self.distance_from_free_space:.2f} m from "
+            f"the free space, further than the {self.distance_kept_from_obstacles:.2f} "
+            f"m the base keeps from obstacles, so the way to it may be blocked."
+        )
+
+    def suggest_correction(self) -> str:
+        return (
+            "start or end the drive at a place in the room the robot can stand in, "
+            "away from the furniture."
         )
 
 
