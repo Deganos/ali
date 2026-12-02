@@ -11,39 +11,53 @@ from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
 from typing_extensions import Iterator
 
 from coraplex.demonstrations import RobotDemonstration
+from coraplex.datastructures.enums import SpeechTopic
+from coraplex.exceptions import SpeechSubscriberMissing
 from coraplex.perception import CameraFrameCapture
 from coraplex.plans.context_extensions import RobotAccess
 from coraplex.plans.executors import RealRobotPlanExecutor
+from coraplex.plans.plan_transformation import PlanRewriting
+from coraplex.robot_plans.plan_transformations import DetectWithRoboKudo
+from coraplex.robot_plans.robot_specific_plan_transformations import (
+    SpeakThroughTheHSRVoice,
+)
+from coraplex.robot_plans.actions.core.talking import TalkingAction
 from coraplex.robot_plans.generated_commands import (
+    ActionMapper,
     ActionType,
+    FindPersonAction,
     GeneratedCommand,
+    InstructionGiver,
     PayloadKey,
     PersonDetection,
     WorldReferenceResolver,
 )
 from cramph.context import StatechartContext
-from robokudo.analysis_engine_process import AnalysisEngineProcess
+from cramspeech.inference.plan_model import PlanModel
+from robokudo.analysis_engine_process import AnalysisEngineModule, AnalysisEngineProcess
 from robokudo.io.simulated_camera import RoboKudoSimulatedPerception
 from semantic_digital_twin.adapters.multi_sim import MujocoSim
-from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix
+from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix, Point2
 from semantic_digital_twin.collision_checking.gripped_object_rules import (
     AllowCollisionWithGrippedObjects,
 )
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
 from semantic_digital_twin.reasoning.queries import (
     find_objects_in_room,
-    find_objects_room,
+    find_the_room_of_an_object,
 )
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.semantic_annotations.mixins import IsPerceivable
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Floor,
     Human,
+    Kitchen,
     LivingRoom,
     Room,
 )
@@ -55,6 +69,23 @@ from semantic_digital_twin.world_description.world_entity import Body
 
 
 # %% Fixtures
+
+
+@pytest.fixture(scope="module")
+def gpsr_real_demo(gpsr_demo: ModuleType) -> ModuleType:
+    """
+    The real GPSR entry point, using the same demonstration module as the tests.
+    """
+    folder = Path(__file__).parents[2] / "coraplex" / "demos" / "coraplex_gpsr_demo"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "demo", gpsr_demo)
+        specification = importlib.util.spec_from_file_location(
+            "gpsr_real_demo", folder / "real_demo.py"
+        )
+        module = importlib.util.module_from_spec(specification)
+        patch.setitem(sys.modules, specification.name, module)
+        specification.loader.exec_module(module)
+    return module
 
 
 @pytest.fixture(scope="module")
@@ -72,6 +103,72 @@ def gpsr_demo() -> ModuleType:
         patch.setitem(sys.modules, specification.name, module)
         specification.loader.exec_module(module)
     return module
+
+
+def test_real_gpsr_uses_object_detection_and_the_real_executor(
+    gpsr_real_demo: ModuleType,
+) -> None:
+    """
+    The real demonstration sends plans to Giskard and detects objects with RoboKudo.
+    """
+    demonstration = gpsr_real_demo.RealGPSRDemonstration(
+        plan_model=PlanModel(model_path=Path("model.gguf"))
+    )
+    assert issubclass(demonstration.executor_type, RealRobotPlanExecutor)
+    assert (
+        demonstration.analysis_engine.analysis_engine
+        == AnalysisEngineModule.OBJECT_DETECTION
+    )
+
+
+def test_real_gpsr_keeps_speech_on_the_toya_topic(gpsr_real_demo: ModuleType) -> None:
+    """
+    The real executor does not redirect the text-to-speech action to the HSR voice.
+    """
+    adaptations = gpsr_real_demo.ToyaPlanExecutor.__dataclass_fields__[
+        "plan_adaptations"
+    ].default_factory()
+    assert not any(
+        isinstance(adaptation, SpeakThroughTheHSRVoice) for adaptation in adaptations
+    )
+
+
+def test_real_gpsr_requires_a_speech_subscriber(
+    gpsr_real_demo: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The demonstration stops before starting perception when Toya's speech node is
+    absent.
+    """
+    node = Mock()
+    node.count_subscribers.return_value = 0
+    monkeypatch.setattr(RobotDemonstration, "ros_node", property(lambda self: node))
+    demonstration = gpsr_real_demo.RealGPSRDemonstration(
+        plan_model=PlanModel(model_path=Path("model.gguf")),
+        speech_discovery_timeout=timedelta(),
+    )
+    with pytest.raises(SpeechSubscriberMissing):
+        demonstration.start_simulation(World())
+    node.count_subscribers.assert_called_once_with(SpeechTopic.TEXT_TO_SAY)
+
+
+def test_real_gpsr_starts_perception_when_speech_is_available(
+    gpsr_real_demo: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    analysis_engine: RecordingAnalysisEngine,
+) -> None:
+    """
+    Once the speech subscriber is visible, the real camera's perception is started.
+    """
+    node = Mock()
+    node.count_subscribers.return_value = 1
+    monkeypatch.setattr(RobotDemonstration, "ros_node", property(lambda self: node))
+    demonstration = gpsr_real_demo.RealGPSRDemonstration(
+        plan_model=PlanModel(model_path=Path("model.gguf")),
+        analysis_engine=analysis_engine,
+    )
+    demonstration.start_simulation(World())
+    assert analysis_engine.starts == 1
 
 
 @pytest.fixture
@@ -216,6 +313,25 @@ def test_the_scene_is_specified_by_the_kitchen_of_the_demonstration(
     )
 
 
+def test_simulated_robot_starts_on_free_kitchen_floor(
+    demonstration_world: World,
+) -> None:
+    """
+    The simulated robot starts where its first drive may leave from: on the kitchen
+    floor, as far from the furniture as the drives of the plan keep it.
+    """
+    [robot] = demonstration_world.get_semantic_annotations_by_type(HSRB)
+    [kitchen] = demonstration_world.get_semantic_annotations_by_type(Kitchen)
+    free_space = kitchen.floor.navigable_space(
+        robot=robot, margin=ActionMapper.obstacle_clearance
+    )
+    start = demonstration_world.transform(
+        Point2.from_pose(robot.root.global_pose),
+        free_space.search_space.reference_frame,
+    )
+    assert free_space.is_free(point=start)
+
+
 def test_milk_stands_at_the_front_edge_of_the_counter_top(
     gpsr_demo: ModuleType,
     demonstration_world: World,
@@ -278,7 +394,9 @@ def test_another_person_stands_in_the_living_room(
     """
     The only person in the living room is the one added there.
     """
-    assert find_objects_in_room(Human, LivingRoom, demonstration_world) == [
+    assert find_objects_in_room(
+        object_type=Human, room_type=LivingRoom, world=demonstration_world
+    ) == [
         demonstration_world.get_semantic_annotation_by_name(
             gpsr_demo.SceneName.LIVING_ROOM_PERSON
         )
@@ -292,7 +410,7 @@ def test_a_person_in_no_named_room_is_the_one_in_the_kitchen(
     A command that names no room still leads to the person in the kitchen.
     """
     person = WorldReferenceResolver(world=demonstration_world).resolve_person(
-        gpsr_demo.SceneName.PERSON, None
+        description=gpsr_demo.SceneName.PERSON, location=None
     )
     assert person is demonstration_world.get_semantic_annotation_by_name(
         gpsr_demo.SceneName.PERSON
@@ -315,7 +433,9 @@ def test_asking_the_person_in_the_living_room_finds_them_there(
         {PayloadKey.ACTION: ActionType.FIND, PayloadKey.PERSON: "person"},
     ]
     command = GeneratedCommand.from_json(
-        {PayloadKey.PLANS: [plan]}, "ask the person in the living room", context
+        data={PayloadKey.PLANS: [plan]},
+        instruction="ask the person in the living room",
+        context=context,
     )
     assert command.plans[0].actions[
         -1
@@ -355,7 +475,7 @@ def test_every_room_holds_an_object(demonstration_world: World) -> None:
     The objects are spread over every room.
     """
     rooms_with_objects = {
-        type(find_objects_room(graspable))
+        type(find_the_room_of_an_object(graspable))
         for graspable in demonstration_world.get_semantic_annotations_by_type(
             IsPerceivable
         )
@@ -460,16 +580,53 @@ def test_robot_may_touch_whatever_object_it_grips(demonstration_world: World) ->
     )
 
 
-def test_context_without_perception_gives_the_plan_its_robot(
+def test_context_without_perception_gives_the_plan_its_robot_and_instruction_giver(
     demonstration: RobotDemonstration, demonstration_world: World
 ) -> None:
     """
-    Without perception, the plan's context only gives access to the robot.
+    Without perception, the plan's context only gives access to the robot and names the
+    person whom ``me`` refers to.
     """
     [robot] = demonstration_world.get_semantic_annotations_by_type(HSRB)
-    [extension] = demonstration.build_context_extensions(demonstration_world)
-    assert isinstance(extension, RobotAccess)
-    assert extension.robot is robot
+    [robot_access, instruction_giver] = demonstration.build_context_extensions(
+        demonstration_world
+    )
+    assert isinstance(robot_access, RobotAccess)
+    assert robot_access.robot is robot
+    assert isinstance(instruction_giver, InstructionGiver)
+    assert (
+        instruction_giver.person
+        is demonstration_world.get_semantic_annotation_by_name(
+            demonstration.instruction_giver_name
+        )
+    )
+
+
+# %% Receiving the instruction
+
+
+def test_robot_offers_its_help_once_it_stands_before_the_instruction_giver(
+    gpsr_demo: ModuleType, demonstration_world: World
+) -> None:
+    """
+    At the instruction point the robot first drives before the instruction giver and
+    then asks how it can help, so the person speaks once the robot faces them.
+    """
+    demonstration = gpsr_demo.InstructionPointDemonstration(
+        plan_model=PlanModel(model_path=Path("never_loaded.gguf")), headless=True
+    )
+    context = StatechartContext.with_extensions(
+        world=demonstration_world,
+        extensions=demonstration.build_context_extensions(demonstration_world),
+    )
+    [sequence] = demonstration.build_drive_to_instruction_point(context).top_level_nodes
+    finding, offering_help = sequence.nodes
+    assert isinstance(finding, FindPersonAction)
+    assert finding.person is demonstration_world.get_semantic_annotation_by_name(
+        demonstration.instruction_giver_name
+    )
+    assert isinstance(offering_help, TalkingAction)
+    assert offering_help.speaking_text == demonstration.offer_of_help
 
 
 # %% Perceiving on the real robot
@@ -553,13 +710,39 @@ def test_real_robot_context_lets_the_plan_detect_people_without_capturing_frames
     """
     real_robot_demonstration.start_simulation(demonstration_world)
 
-    [robot_access, person_detection] = (
+    [robot_access, _, person_detection] = (
         real_robot_demonstration.build_context_extensions(demonstration_world)
     )
 
     assert isinstance(robot_access, RobotAccess)
     assert isinstance(person_detection, PersonDetection)
     assert person_detection.query is real_robot_demonstration.query
+
+
+def test_object_detection_lets_robokudo_answer_the_searches_instead_of_people(
+    gpsr_demo: ModuleType, demonstration_world: World
+) -> None:
+    """
+    With RoboKudo's object detection running, the plan's context lets RoboKudo answer
+    what the searches detect, and asks it about no person.
+    """
+    demonstration = gpsr_demo.GeneratedCommandDemonstration(
+        json_plan='{"plans": []}',
+        instruction="",
+        executor_type=RealRobotPlanExecutor,
+        analysis_engine=RecordingAnalysisEngine(
+            analysis_engine=AnalysisEngineModule.OBJECT_DETECTION
+        ),
+    )
+
+    [robot_access, _, plan_rewriting] = demonstration.build_context_extensions(
+        demonstration_world
+    )
+
+    assert isinstance(robot_access, RobotAccess)
+    assert isinstance(plan_rewriting, PlanRewriting)
+    [transformation] = plan_rewriting.transformations
+    assert isinstance(transformation, DetectWithRoboKudo)
 
 
 def test_tearing_down_a_real_robot_run_stops_the_analysis_engine(

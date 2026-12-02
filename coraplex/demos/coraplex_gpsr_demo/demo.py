@@ -8,31 +8,25 @@ from __future__ import annotations
 # %% Imports
 import json
 import logging
-import re
 import sys
 import threading
 import weakref
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
-from itertools import groupby
 from pathlib import Path
 
 import coraplex
 import mujoco
 import numpy
+from coraplex.robot_plans.actions.core.talking import TalkingAction
 from coraplex.robot_plans.generated_commands import (
     ActionMapper,
-    ActionType,
     DetectedObjectType,
-    FindPersonAction,
     GeneratedCommand,
-    GeneratedPlan,
-    PayloadKey,
+    InstructionGiver,
     PersonDetection,
-    PlannedAction,
 )
-from cramspeech.inference.plan import PlanAction
 from cramspeech.inference.plan_model import PlanModel
 from cramspeech.microphone import Microphone
 from cramspeech.speech_recognizer import SpeechRecognizer
@@ -45,7 +39,8 @@ from coraplex.plans.executors import (
     PlanExecutor,
     RealRobotPlanExecutor,
 )
-from coraplex.robot_plans.actions.core.navigation import FaceAtAction
+from coraplex.plans.plan_transformation import PlanRewriting
+from coraplex.robot_plans.plan_transformations import DetectWithRoboKudo
 from coraplex.robot_plans.transformation_by_room import RoomVisitPlanner
 from cramph.composites import Sequence
 from cramph.context import ContextExtension, StatechartContext
@@ -73,7 +68,6 @@ from semantic_digital_twin.collision_checking.gripped_object_rules import (
 )
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
 from semantic_digital_twin.predefined_maps.kitchen_environment import KitchenEnvironment
-from semantic_digital_twin.reasoning.queries import find_objects_room
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.robots.robot_parts import AbstractRobot
 from semantic_digital_twin.semantic_annotations.mixins import HasRootBody
@@ -87,7 +81,7 @@ from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Room,
     Spoon,
 )
-from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix, Pose
+from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix
 from semantic_digital_twin.specifications.connections import (
     Connection6DoFSpecification,
 )
@@ -102,10 +96,7 @@ from semantic_digital_twin.specifications.worlds import WorldSpecification
 from semantic_digital_twin.world import World
 from semantic_digital_twin.world_description.connections import FixedConnection
 from semantic_digital_twin.world_description.contact import ContactParameters
-from semantic_digital_twin.world_description.world_entity import (
-    Body,
-    SemanticAnnotation,
-)
+from semantic_digital_twin.world_description.world_entity import Body
 
 # %% Scene vocabulary
 
@@ -164,36 +155,6 @@ class SceneName(StrEnum):
 
     LIVING_ROOM_HUMAN = "living_room_human"
     """The body of the person in the living room."""
-
-
-class PersonReference(StrEnum):
-    """The words an instruction and its plans refer to a person with, instead
-    of describing them."""
-
-    INSTRUCTION_GIVER = "me"
-    """The person who gave the instruction."""
-
-    def is_named_in_step(self, *, step: dict[str, str]) -> bool:
-        """
-        :param step: One step of a generated plan.
-        :return: Whether the step acts on, or goes to, the person this word refers to.
-        """
-        return self in (step.get(PayloadKey.PERSON), step.get(PayloadKey.LOCATION))
-
-    def is_spoken_in(self, *, instruction: str) -> bool:
-        """
-        :param instruction: The instruction as it was spoken.
-        :return: Whether the instruction contains this word.
-        """
-        return re.search(rf"\b{self}\b", instruction, re.IGNORECASE) is not None
-
-
-class SpokenText(StrEnum):
-    """The texts of a generated plan that stand for something else the robot
-    says."""
-
-    RESULT = "<result>"
-    """What the robot found out, which it reports to the instruction giver."""
 
 
 class SceneFile(PathEnumeration):
@@ -368,6 +329,12 @@ class GeneratedCommandDemonstration(RobotDemonstration):
     scene_joints_movable: bool = False
     """Whether the kitchen's doors and drawers move; fixed, they simulate faster."""
 
+    robot_start: HomogeneousTransformationMatrix = field(
+        default_factory=lambda: HomogeneousTransformationMatrix.from_xyz_rpy(x=0.8)
+    )
+    """Where the simulated HSR starts: on the kitchen floor, facing into the kitchen,
+    far enough from the wall behind it for the drives of the plan to leave from."""
+
     kitchen_environment: KitchenEnvironment = field(default_factory=KitchenEnvironment)
     """The kitchen the scene is built from, whose measurements place the
     person."""
@@ -419,8 +386,8 @@ class GeneratedCommandDemonstration(RobotDemonstration):
     """The objects on the furniture besides the milk."""
 
     instruction_giver_name: SceneName = SceneName.PERSON
-    """The person who gives the instruction, whom the robot returns to whenever
-    the instruction or a step of its plans says ``me``."""
+    """The person who gives the instruction, whom ``me`` in the instruction and its
+    plans refers to."""
 
     friction_cone: mujoco.mjtCone = mujoco.mjtCone.mjCONE_ELLIPTIC
     """The friction cone the contacts use; the elliptic cone keeps a held
@@ -435,9 +402,11 @@ class GeneratedCommandDemonstration(RobotDemonstration):
     stays where the fingers hold it."""
 
     analysis_engine: AnalysisEngineProcess | None = None
-    """The RoboKudo pipeline the plan asks to detect people, or ``None`` to find people
-    without perception. A physically simulated run perceives through
-    :attr:`simulated_perception`, which looks through the simulated head camera."""
+    """The RoboKudo pipeline the plan asks to detect people, or, if it runs
+    :attr:`~robokudo.analysis_engine_process.AnalysisEngineModule.OBJECT_DETECTION`,
+    the objects its searches look for; ``None`` to find both without perception. A
+    physically simulated run perceives through :attr:`simulated_perception`, which
+    looks through the simulated head camera."""
 
     query: RoboKudoQuery = field(
         default_factory=lambda: RoboKudoQuery(object_type=DetectedObjectType.HUMAN)
@@ -474,7 +443,10 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         return WorldSpecification(world_source=self.kitchen_environment)
 
     def robot_specification(self) -> RobotSpecification:
-        return RobotSpecification(self.used_robot)
+        return RobotSpecification(
+            semantic_annotation_type=self.used_robot,
+            odometry_T_robot_start=self.robot_start,
+        )
 
     def build_simulated_world(self) -> World:
         """
@@ -550,8 +522,21 @@ class GeneratedCommandDemonstration(RobotDemonstration):
 
     def build_context_extensions(self, world: World) -> list[ContextExtension]:
         [robot] = world.get_semantic_annotations_by_type(self.used_robot)
-        extensions: list[ContextExtension] = [RobotAccess(robot=robot)]
+        extensions: list[ContextExtension] = [
+            RobotAccess(robot=robot),
+            InstructionGiver(
+                person=world.get_semantic_annotation_by_name(
+                    self.instruction_giver_name
+                )
+            ),
+        ]
         if self.analysis_engine is None:
+            return extensions
+        if (
+            self.analysis_engine.analysis_engine
+            == AnalysisEngineModule.OBJECT_DETECTION
+        ):
+            extensions.append(PlanRewriting(transformations=[DetectWithRoboKudo()]))
             return extensions
         extensions.append(PersonDetection(query=self.query))
         return extensions
@@ -595,17 +580,36 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         Perform the actions of every plan of the generated command, room visit by
         room visit, in the order
         :meth:`~coraplex.robot_plans.transformation_by_room.RoomVisitPlanner.transform_plan_by_rooms`
-        orders them into.
+        orders them into, and log each action.
         """
-        generated_command = self.map_generated_command(context=context)
+        generated_command = GeneratedCommand.from_json(
+            data=json.loads(self.json_plan),
+            instruction=self.instruction,
+            context=context,
+        )
+        logger = logging.getLogger(__name__)
+        for plan in generated_command.plans:
+            for planned_action in plan.actions:
+                logger.info(
+                    "%s | location: %s | object: %s | person: %s",
+                    type(planned_action.action).__name__,
+                    planned_action.location and planned_action.location.name,
+                    planned_action.object_annotation
+                    and planned_action.object_annotation.name,
+                    planned_action.person and planned_action.person.name,
+                )
         fallback_room_types = {
             type(room) for room in context.world.get_semantic_annotations_by_type(Room)
         }
-        commands = [
-            plan.to_command(generated_command.instruction, fallback_room_types)
-            for plan in generated_command.plans
-        ]
-        room_visits = RoomVisitPlanner().transform_plan_by_rooms(commands)
+        room_visits = RoomVisitPlanner().transform_plan_by_rooms(
+            [
+                plan.to_command(
+                    instruction=generated_command.instruction,
+                    fallback_room_types=fallback_room_types,
+                )
+                for plan in generated_command.plans
+            ]
+        )
         statechart = Statechart(context=context)
         statechart.add_node(
             node=Sequence(
@@ -617,166 +621,6 @@ class GeneratedCommandDemonstration(RobotDemonstration):
             )
         )
         return statechart
-
-    def map_generated_command(self, *, context: StatechartContext) -> GeneratedCommand:
-        """
-        Map :attr:`json_plan` to the actions the robot performs, and log each of them.
-        If only :attr:`instruction` says ``me``, the robot returns to the instruction
-        giver in the end, before it reports a result.
-
-        :param context: The context of the plan the command runs in.
-        :return: The command with its plans of actions.
-        """
-        plans_of_steps = json.loads(self.json_plan)[PayloadKey.PLANS]
-        command = GeneratedCommand(
-            instruction=self.instruction,
-            plans=[
-                self.map_plan(steps=steps, context=context) for steps in plans_of_steps
-            ],
-        )
-        giver = PersonReference.INSTRUCTION_GIVER
-        returns_to_giver = any(
-            giver.is_named_in_step(step=step)
-            for steps in plans_of_steps
-            for step in steps
-        )
-        if (
-            command.plans
-            and giver.is_spoken_in(instruction=self.instruction)
-            and not returns_to_giver
-        ):
-            actions = command.plans[-1].actions
-            reports_result = bool(actions) and actions[-1].text == SpokenText.RESULT
-            actions.insert(
-                len(actions) - int(reports_result),
-                self.return_to_instruction_giver(world=context.world),
-            )
-        logger = logging.getLogger(__name__)
-        for plan in command.plans:
-            for action in plan.actions:
-                logger.info(
-                    "%s | location: %s | object: %s | person: %s",
-                    type(action.action).__name__,
-                    None if action.location is None else type(action.location).__name__,
-                    None
-                    if action.object_annotation is None
-                    else type(action.object_annotation).__name__,
-                    None if action.person is None else action.person.name,
-                )
-                logger.info("%s", action.action)
-        return command
-
-    def map_plan(
-        self, *, steps: list[dict[str, str]], context: StatechartContext
-    ) -> GeneratedPlan:
-        """
-        Consecutive steps that name ``me`` become one return to the instruction giver.
-
-        .. warning:: The robot does not hand over what it is to give them.
-
-        :param steps: The steps of one generated plan.
-        :param context: The context of the plan the steps run in.
-        :return: The plan of the actions the robot performs for the steps.
-        """
-        actions: list[PlannedAction] = []
-        for names_giver, group in groupby(
-            steps,
-            key=lambda step: PersonReference.INSTRUCTION_GIVER.is_named_in_step(
-                step=step
-            ),
-        ):
-            grouped_steps = list(group)
-            if not names_giver:
-                actions.extend(
-                    self.map_steps_without_giver(steps=grouped_steps, context=context)
-                )
-                continue
-            actions.append(self.return_to_instruction_giver(world=context.world))
-            if any(
-                step[PayloadKey.ACTION] == PlanAction.GIVE for step in grouped_steps
-            ):
-                logging.getLogger(__name__).warning(
-                    "Handing over is not supported: the robot only returns to %s",
-                    self.instruction_giver_name,
-                )
-        return GeneratedPlan(actions=actions)
-
-    def map_steps_without_giver(
-        self, *, steps: list[dict[str, str]], context: StatechartContext
-    ) -> list[PlannedAction]:
-        """
-        A step that finds an object the world does not hold, such as ``what``, becomes
-        looking at the place the steps before it went to.
-
-        :param steps: Consecutive steps of a generated plan that do not name ``me``.
-        :param context: The context of the plan the steps run in.
-        :return: The actions the robot performs for the steps.
-        """
-        is_looking = [
-            self.finds_unknown_object(step=step, world=context.world) for step in steps
-        ]
-        mapped_actions = iter(
-            GeneratedPlan.from_json(
-                data=[step for step, looks in zip(steps, is_looking) if not looks],
-                context=context,
-            ).actions
-        )
-        actions: list[PlannedAction] = []
-        place: SemanticAnnotation | None = None
-        for step, looks in zip(steps, is_looking):
-            if not looks:
-                actions.append(next(mapped_actions))
-                place = actions[-1].location or place
-                continue
-            if not isinstance(place, HasRootBody):
-                logging.getLogger(__name__).warning(
-                    "No furniture to look at for %r", step[PayloadKey.OBJECT]
-                )
-                continue
-            logging.getLogger(__name__).warning(
-                "Looking at %s for %r without recognizing objects",
-                place.name,
-                step[PayloadKey.OBJECT],
-            )
-            actions.append(
-                PlannedAction(
-                    action=FaceAtAction(look_target=Pose(reference_frame=place.root)),
-                    location=place,
-                )
-            )
-        return actions
-
-    @staticmethod
-    def finds_unknown_object(*, step: dict[str, str], world: World) -> bool:
-        """
-        :param step: One step of a generated plan.
-        :param world: The world the plan runs in.
-        :return: Whether the step finds an object that no annotation in ``world`` is
-            named like.
-        """
-        return (
-            step[PayloadKey.ACTION] == ActionType.FIND
-            and PayloadKey.OBJECT in step
-            and all(
-                annotation.name.name != step[PayloadKey.OBJECT]
-                for annotation in world.semantic_annotations
-            )
-        )
-
-    def return_to_instruction_giver(self, *, world: World) -> PlannedAction:
-        """
-        :param world: The world holding the instruction giver.
-        :return: Driving to the instruction point in front of the instruction giver,
-            performed in the room they are in.
-        """
-        giver = world.get_semantic_annotation_by_name(self.instruction_giver_name)
-        return PlannedAction(
-            action=FindPersonAction(
-                person=giver, obstacle_clearance=ActionMapper.obstacle_clearance
-            ),
-            location=find_objects_room(giver),
-            person=giver,
-        )
 
     def place_milk(self, *, world: World) -> HasRootBody:
         """
@@ -1007,7 +851,7 @@ class GeneratedCommandDemonstration(RobotDemonstration):
 class InstructionPointDemonstration(GeneratedCommandDemonstration):
     """
     The robot first drives to the instruction point in front of the instruction giver,
-    receives its instruction there and only then carries it out.
+    offers its help, receives its instruction there and only then carries it out.
     """
 
     json_plan: str = field(init=False, default="")
@@ -1026,6 +870,10 @@ class InstructionPointDemonstration(GeneratedCommandDemonstration):
 
     listening_timeout: float = 30.0
     """How long to wait for the instruction to be spoken, in seconds."""
+
+    offer_of_help: str = "How can I help you?"
+    """What the robot says once it stands before the instruction giver, inviting
+    the instruction."""
 
     def perform_plan(self, world: World) -> None:
         """Differs from :meth:`RobotDemonstration.perform_plan` in first driving
@@ -1046,11 +894,17 @@ class InstructionPointDemonstration(GeneratedCommandDemonstration):
     ) -> Statechart:
         """
         :param context: The context the drive runs in.
-        :return: Driving to the instruction point.
+        :return: Driving to the instruction point and offering help there.
         """
         statechart = Statechart(context=context)
-        drive = self.return_to_instruction_giver(world=context.world)
-        statechart.add_node(node=Sequence(nodes=[drive.action]))
+        statechart.add_node(
+            node=Sequence(
+                nodes=[
+                    ActionMapper(context=context).create_return_to_instruction_giver(),
+                    TalkingAction(speaking_text=self.offer_of_help),
+                ]
+            )
+        )
         return statechart
 
     def receive_instruction(self) -> str:
@@ -1070,6 +924,8 @@ def main(
     uses_real_robot: bool = False,
     headless: bool = False,
     perceives: bool = True,
+    analysis_engine_module: AnalysisEngineModule = AnalysisEngineModule.HUMAN_DETECTION,
+    perception_startup_timeout: timedelta = timedelta(minutes=10),
     instruction: str | None = None,
     plan_model_path: Path = Path("/home/hanna/SUTURO_Master/nlp_llm/plan-q4.gguf"),
     listening_timeout: float = 30.0,
@@ -1080,7 +936,11 @@ def main(
     :param uses_real_robot: Whether the real HSR carries out the command, through the
         Giskard it runs, instead of the HSR simulated in MuJoCo.
     :param headless: Whether the physics runs without a viewer.
-    :param perceives: Whether RoboKudo is started and asked to detect the person.
+    :param perceives: Whether RoboKudo is started and asked to detect.
+    :param analysis_engine_module: The RoboKudo pipeline started if it perceives:
+        :attr:`AnalysisEngineModule.HUMAN_DETECTION` detects the person,
+        :attr:`AnalysisEngineModule.OBJECT_DETECTION` the objects a search looks for.
+    :param perception_startup_timeout: How long to wait for RoboKudo to start.
     :param instruction: The command the robot receives at the instruction point, or
         ``None`` to hear it through the microphone there.
     :param plan_model_path: The GGUF file of the model that writes the plans for the
@@ -1101,7 +961,9 @@ def main(
         ),
         analysis_engine=(
             AnalysisEngineProcess(
-                analysis_engine=AnalysisEngineModule.HUMAN_DETECTION, shows_views=False
+                analysis_engine=analysis_engine_module,
+                shows_views=False,
+                startup_timeout=perception_startup_timeout,
             )
             if perceives
             else None

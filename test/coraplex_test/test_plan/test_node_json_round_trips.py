@@ -26,7 +26,12 @@ from coraplex.robot_plans import generated_commands
 from coraplex.robot_plans.actions import core
 from coraplex.robot_plans.generated_commands import (
     FindPersonAction,
-    ManipulationAtStandingPoseAction,
+    ApproachAndPickUpAction,
+    ApproachAndPlaceAction,
+    MoveAndPickUpTouchingAction,
+    NavigateToPlaceAction,
+    PublishSearchResult,
+    ReportSearchResultAction,
 )
 from coraplex.robot_plans.actions.composite import (
     carrying,
@@ -58,6 +63,7 @@ from coraplex.robot_plans.actions.core.misc import (
 from coraplex.robot_plans.actions.core.navigation import (
     ElevatorNavigation,
     FaceAtAction,
+    GetReadyToDriveAction,
     LookAtAction,
     NavigateAction,
     PathPlanningNavigateAction,
@@ -249,8 +255,15 @@ def _place(world: World) -> PlaceAction:
     return PlaceAction(arm=_arm(world), graspable=_milk(world), goal_pose=_pose(world))
 
 
-def _move_and_pick_up(world: World) -> MoveAndPickUpAction:
-    return MoveAndPickUpAction(
+def _move_and_pick_up(
+    world: World, pick_up_type: type[MoveAndPickUpAction] = MoveAndPickUpAction
+) -> MoveAndPickUpAction:
+    """
+    :param world: The world the milk and the poses are taken from.
+    :param pick_up_type: The kind of pick-up to build.
+    :return: A pick-up of the milk, driving to and facing the shared test pose.
+    """
+    return pick_up_type(
         navigate=_navigate(world),
         face_and_look_at=_face_and_look_at(world),
         pick_up=_pick_up(world),
@@ -387,6 +400,9 @@ def _navigation_and_perception_cases() -> list[ActionRoundTripCase]:
             LookAtAction, lambda world: [LookAtAction(look_target=_pose(world))]
         ),
         ActionRoundTripCase(
+            GetReadyToDriveAction, lambda world: [GetReadyToDriveAction()]
+        ),
+        ActionRoundTripCase(
             FaceAtAction, lambda world: [FaceAtAction(look_target=_pose(world))]
         ),
         ActionRoundTripCase(
@@ -503,6 +519,12 @@ def _manipulation_cases() -> list[ActionRoundTripCase]:
             MoveAndPickUpAction, lambda world: [_move_and_pick_up(world)]
         ),
         ActionRoundTripCase(
+            MoveAndPickUpTouchingAction,
+            lambda world: [
+                _move_and_pick_up(world, pick_up_type=MoveAndPickUpTouchingAction)
+            ],
+        ),
+        ActionRoundTripCase(
             MoveAndPlaceAction,
             lambda world: [_pick_up(world), _move_and_place(world)],
         ),
@@ -614,10 +636,11 @@ def cases() -> list[ActionRoundTripCase]:
 def node_types_needing_a_case() -> set[type[StatechartNode]]:
     """
     :return: The action and perception node classes that compile without a ROS node;
-        :class:`TalkingAction` publishes through one and is tested on its own.
-        :class:`ManipulationAtStandingPoseAction` and :class:`FindPersonAction` always
-        drive through an underspecified node, which the sender grounds, so they are
-        left out like it.
+        :class:`TalkingAction` and the search result report publish through one and are
+        tested on their own.
+        :class:`ApproachAndPickUpAction`, :class:`ApproachAndPlaceAction`,
+        :class:`NavigateToPlaceAction` and :class:`FindPersonAction` always drive through
+        an underspecified node, which the sender grounds, so they are left out like it.
     """
     return set().union(
         *(
@@ -632,7 +655,15 @@ def node_types_needing_a_case() -> set[type[StatechartNode]]:
                 generated_commands,
             )
         )
-    ) - {TalkingAction, ManipulationAtStandingPoseAction, FindPersonAction}
+    ) - {
+        TalkingAction,
+        PublishSearchResult,
+        ReportSearchResultAction,
+        ApproachAndPickUpAction,
+        ApproachAndPlaceAction,
+        NavigateToPlaceAction,
+        FindPersonAction,
+    }
 
 
 @pytest.fixture()

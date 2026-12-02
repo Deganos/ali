@@ -7,12 +7,17 @@ from __future__ import annotations
 
 # %% Imports
 
-import numpy
-from dataclasses import dataclass
+import logging
+import re
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 from enum import StrEnum
 
+import numpy
+from std_msgs.msg import String
 from typing_extensions import Any, Self
 
+from coraplex.datastructures.enums import SpeechTopic
 from coraplex.exceptions import (
     LocationNotInWorld,
     LocationWithoutBody,
@@ -20,73 +25,67 @@ from coraplex.exceptions import (
     NoFreeStandingPose,
     NoFreeSurface,
     NoFreeTableInRoom,
-    NoGraspFitsGripper,
     NoPersonFound,
-    NoStandingPoseOnFloor,
+    NoRoomToSearch,
     NothingToFind,
     ObjectNotGraspable,
     ObjectNotInRoom,
     UnmappedActionType,
 )
-from semantic_digital_twin.robots.robot_parts import Arm
-from semantic_digital_twin.semantic_annotations.class_finder import (
-    SemanticAnnotationClassFinder,
-)
-
-
-from coraplex.locations.locations import ReachabilityLocation
+from coraplex.locations.locations import CloseVisibilityLocation, NavigableLocation
 from coraplex.perception import RoboKudoQuery, RoboKudoQueryTask
 from coraplex.plans.context_extensions import RobotAccess
-from coraplex.querying.grasp_closeness import GraspsByCloseness
 from coraplex.robot_plans.actions.base import Action, SequentialAction
+from coraplex.robot_plans.actions.composite.searching import SearchRoomAction
 from coraplex.robot_plans.actions.composite.transporting import (
     MoveAndPickUpAction,
     MoveAndPlaceAction,
 )
 from coraplex.robot_plans.actions.core.navigation import (
     FaceAtAction,
+    GetReadyToDriveAction,
     NavigateAction,
     PathPlanningNavigateAction,
 )
-from coraplex.robot_plans.actions.core.robot_body import MoveTorsoAction, ParkArmsAction
 from coraplex.robot_plans.actions.core.placing import YawKeepingPlaceAction
+from coraplex.robot_plans.actions.core.robot_body import ParkArmsAction
 from coraplex.robot_plans.actions.core.talking import TalkingAction
 from coraplex.robot_plans.task_definitions import Command, Step
 from cramph.context import ContextExtension, StatechartContext
 from cramph.node import StatechartNode
-from krrood.entity_query_language.factories import a
+from giskardpy.motion_statechart.ros2_nodes.topics import PublishOnStart
+from krrood.entity_query_language.factories import a, variable
 from krrood.entity_query_language.query.match import Match
 from krrood_spatial_math.spatial_types import (
     HomogeneousTransformationMatrix,
+    Point2,
     Point3,
     Pose,
     Pose2D,
-    Vector3,
 )
 from semantic_digital_twin.collision_checking.collision_matrix import CollisionRule
 from semantic_digital_twin.collision_checking.collision_rules import (
     AllowCollisionBetweenGroups,
 )
-from semantic_digital_twin.datastructures.definitions import TorsoState
-from semantic_digital_twin.reasoning.predicates import OverFloorPlan
 from semantic_digital_twin.reasoning.queries import (
-    find_free_space_in_room,
-    find_free_space_next_to,
     find_objects_in_room,
-    find_objects_room,
+    find_the_room_of_an_object,
+)
+from semantic_digital_twin.robots.robot_parts import AbstractRobot, Arm
+from semantic_digital_twin.semantic_annotations.class_finder import (
+    SemanticAnnotationClassFinder,
 )
 from semantic_digital_twin.semantic_annotations.mixins import (
-    IsGraspable,
     HasRootBody,
     HasSupportingSurface,
+    IsGraspable,
 )
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
-    Room,
     Floor,
     Human,
+    Room,
     Table,
 )
-
 from semantic_digital_twin.world import World
 from semantic_digital_twin.world_description.geometry import VolumetricBoundingBox
 from semantic_digital_twin.world_description.shape_collection import (
@@ -121,6 +120,7 @@ class ActionType(StrEnum):
     PICK_UP = "pick_up"
     PLACE = "place"
     FIND = "find"
+    GIVE = "give"
     OPEN = "open"
 
 
@@ -135,7 +135,49 @@ class DetectedObjectType(StrEnum):
     """
 
 
-# %% Perception
+class PersonReference(StrEnum):
+    """
+    The words an instruction and its plans refer to a person with, instead of
+    describing them.
+    """
+
+    INSTRUCTION_GIVER = "me"
+    """
+    The person who gave the instruction.
+    """
+
+    def is_named_in_step(self, *, step: dict[str, str]) -> bool:
+        """
+        :param step: One step of a generated plan.
+        :return: Whether the step acts on, or goes to, the person this word refers to.
+        """
+        return self in (step.get(PayloadKey.PERSON), step.get(PayloadKey.LOCATION))
+
+    def is_spoken_in(self, *, instruction: str) -> bool:
+        """
+        :param instruction: The instruction as it was spoken.
+        :return: Whether the instruction contains this word.
+        """
+        return re.search(rf"\b{self}\b", instruction, re.IGNORECASE) is not None
+
+
+class SpokenText(StrEnum):
+    """
+    The texts of a generated plan that stand for something else the robot says.
+    """
+
+    RESULT = "<result>"
+    """
+    What the robot found out, which it reports to the instruction giver.
+    """
+
+    NO_RESULT = "I have no result to report."
+    """
+    What the robot says when no search result is available.
+    """
+
+
+# %% Context extensions
 
 
 @dataclass
@@ -150,14 +192,154 @@ class PersonDetection(ContextExtension):
     """
 
 
+@dataclass(kw_only=True)
+class InstructionGiver(ContextExtension):
+    """
+    Names the person who gave the instruction, whom ``me`` in it and in its plans refers
+    to.
+    """
+
+    person: Human
+    """
+    The person who gave the instruction.
+    """
+
+
 # %% Actions
+
+
+@dataclass(eq=False, repr=False, kw_only=True)
+class PublishSearchResult(PublishOnStart[String]):
+    """
+    Publishes the surface on which a room search found its object when started.
+    """
+
+    search: SearchRoomAction
+    """
+    The search whose result is reported after it has run.
+    """
+
+    def on_start(self) -> None:
+        """
+        Differs from :meth:`~giskardpy.motion_statechart.ros2_nodes.topics.PublishOnStart.on_start`
+        in publishing the search result available at the time the node starts.
+        """
+        surface = self.search.found_surface
+        if surface is None:
+            self.msg.data = SpokenText.NO_RESULT
+        else:
+            object_name = re.sub(
+                r"(?<!^)(?=[A-Z])", " ", self.search.object_type.__name__
+            ).lower()
+            self.msg.data = f"I found the {object_name} on {surface.name}."
+        super().on_start()
+
+
+@dataclass(eq=False, repr=False, kw_only=True)
+class ReportSearchResultAction(SequentialAction):
+    """
+    Reports the surface on which a room search found its object.
+    """
+
+    search: SearchRoomAction
+    """
+    The search whose result is reported after it has run.
+    """
+
+    def create_steps(self) -> list[StatechartNode]:
+        return [
+            PublishSearchResult(
+                topic_name=SpeechTopic.TEXT_TO_SAY, msg=String(), search=self.search
+            )
+        ]
+
+
+@dataclass(eq=False, repr=False, kw_only=True)
+class NavigateToPlaceAction(SequentialAction):
+    """
+    Lowers the torso and looks ahead, then drives around the furniture and walls to the
+    free spot nearest the middle of :attr:`place`: in it if it is a room, else next to
+    it, facing it.
+    """
+
+    place: Room | HasRootBody
+    """
+    The place to drive to.
+    """
+
+    obstacle_clearance: float
+    """
+    How much further than its radius the base keeps away from the furniture, on the way
+    and where it stands, in meters.
+    """
+
+    def create_steps(self) -> list[StatechartNode | Match]:
+        return [
+            GetReadyToDriveAction(),
+            a(PathPlanningNavigateAction)(
+                planar_goal_pose=self.free_standing_pose(
+                    place=self.place,
+                    robot=self.robot,
+                    obstacle_clearance=self.obstacle_clearance,
+                ),
+                obstacle_clearance=self.obstacle_clearance,
+            ),
+        ]
+
+    @staticmethod
+    def free_standing_pose(
+        *, place: Room | HasRootBody, robot: AbstractRobot, obstacle_clearance: float
+    ) -> Pose2D:
+        """
+        :param place: The place the robot is to stand at.
+        :param robot: The robot whose base stands there.
+        :param obstacle_clearance: How much further than its radius the base keeps away
+            from the furniture, in meters.
+        :return: The spot nearest the middle of ``place`` where the base stands in the
+            free space of the floor of the room ``place`` is or stands in, facing the
+            middle unless ``place`` is that room.
+        :raises NoFreeStandingPose: If ``place`` stands in no room.
+        """
+        room = place if isinstance(place, Room) else find_the_room_of_an_object(place)
+        if room is None:
+            raise NoFreeStandingPose(location=place)
+        world = room.floor.root._world
+        middle = (
+            (place.floor.root if isinstance(place, Room) else place.root)
+            .collision.as_bounding_box_collection_in_frame(world.root)
+            .bounding_box()
+            .center
+        )
+        free_space = room.floor.navigable_space(robot=robot, margin=obstacle_clearance)
+        free_point = world.transform(
+            free_space.nearest_free_point(
+                point=Point2(
+                    float(middle.x), float(middle.y), reference_frame=world.root
+                )
+            ),
+            world.root,
+        )
+        return Pose2D.from_xy_yaw(
+            x=float(free_point.x),
+            y=float(free_point.y),
+            yaw=(
+                0.0
+                if place is room
+                else numpy.arctan2(
+                    float(middle.y) - float(free_point.y),
+                    float(middle.x) - float(free_point.x),
+                )
+            ),
+            reference_frame=world.root,
+        )
 
 
 @dataclass(eq=False, repr=False, kw_only=True)
 class FindPersonAction(SequentialAction):
     """
-    Drives around the furniture and walls to stand in front of a person, facing them,
-    and, if a detection is given, asks the perception pipeline to detect them.
+    Lowers the torso and looks ahead, drives around the furniture and walls to stand in
+    front of a person, facing them, and, if a detection is given, asks the perception
+    pipeline to detect them.
     """
 
     person: Human
@@ -189,6 +371,7 @@ class FindPersonAction(SequentialAction):
             reference_frame=self.person.root,
         )
         steps: list[StatechartNode | Match] = [
+            GetReadyToDriveAction(),
             a(PathPlanningNavigateAction)(
                 planar_goal_pose=Pose2D.from_pose(
                     self.world.transform(viewing_pose, self.world.root)
@@ -203,115 +386,94 @@ class FindPersonAction(SequentialAction):
 
 
 @dataclass(eq=False, repr=False, kw_only=True)
-class ManipulationAtStandingPoseAction(SequentialAction):
+class MoveAndPickUpTouchingAction(MoveAndPickUpAction):
     """
-    Drives around the furniture and walls, avoiding collisions, to one base radius in
-    front of where the robot stands for a manipulation, raises the torso, performs the
-    manipulation, which drives the last stretch, backs straight out by
-    :attr:`back_out_distance`, and parks all arms and lowers the torso.
-
-    .. note:: The standing pose may lie closer to the furniture than a planned path
-        keeps the base.
+    A :class:`MoveAndPickUpAction` whose whole arm, not only its gripper, may touch the
+    object it picks up, which the wrist comes close to.
     """
 
-    standing_pose: Pose2D
-    """
-    Where the robot's base stands while it performs :attr:`manipulation`.
-    """
+    def create_temporary_collision_rules(self) -> list[CollisionRule]:
+        """
+        Differs from :meth:`Action.create_temporary_collision_rules` in allowing the arm
+        to touch the object, also in the copy of the world a candidate is tried in.
+        """
+        return [
+            AllowCollisionBetweenGroups(
+                body_group_a=self.pick_up.arm.bodies_with_collision,
+                body_group_b=[self.pick_up.grasp_candidate.graspable.root],
+            )
+        ]
 
-    manipulated_location: Pose
-    """
-    Where the manipulation reaches to: the object it picks up or the place it puts the
-    object down.
-    """
 
-    manipulation: Action
+@dataclass(eq=False, repr=False, kw_only=True)
+class ApproachAndManipulateAction(SequentialAction, ABC):
     """
-    What the robot does with its arm once it stands at :attr:`standing_pose`, starting
-    with driving there.
+    Lowers the torso and looks ahead, drives around the furniture and walls to where the
+    robot sees :attr:`manipulated_location` from as far off as :attr:`arm` grasps,
+    performs :meth:`create_manipulation`, which drives the last stretch, then backs
+    straight out by :attr:`back_out_distance` and parks the arms.
     """
 
     arm: Arm
     """
-    The arm that performs :attr:`manipulation`.
-    """
-
-    manipulated_object: HasRootBody
-    """
-    The object :attr:`arm` picks up or puts down.
+    The arm that manipulates.
     """
 
     obstacle_clearance: float
     """
-    How much further than its radius the base keeps away from the furniture on the way
-    to the approach pose, in meters.
+    How much further than its radius the base keeps away from the furniture, on the way
+    and where it stands to manipulate, in meters.
     """
 
     back_out_distance: float = 0.5
     """
     How far, in meters, the robot backs straight out after the manipulation, so that
-    driving on does not sweep its base or arm into what it just manipulated.
+    the next drive starts on the free floor and does not sweep the arm into what it
+    just manipulated.
     """
 
-    def create_temporary_collision_rules(self) -> list[CollisionRule]:
+    @property
+    @abstractmethod
+    def manipulated_location(self) -> Pose:
         """
-        Differs from :meth:`Action.create_temporary_collision_rules` in allowing
-        :attr:`arm`, whose wrist comes close to what its gripper grasps, to touch
-        :attr:`manipulated_object`.
+        :return: Where the manipulation reaches to.
         """
-        return [
-            AllowCollisionBetweenGroups(
-                body_group_a=self.arm.bodies_with_collision,
-                body_group_b=[self.manipulated_object.root],
-            )
-        ]
+
+    @abstractmethod
+    def create_manipulation(self) -> Match:
+        """
+        :return: The manipulation, which stands where it reaches
+            :attr:`manipulated_location` from, chosen once it starts.
+        """
 
     def create_steps(self) -> list[StatechartNode | Match]:
         return [
+            GetReadyToDriveAction(),
             a(PathPlanningNavigateAction)(
-                planar_goal_pose=self.approach_pose(),
+                planar_goal_pose=variable(
+                    Pose2D,
+                    domain=NavigableLocation(
+                        location=CloseVisibilityLocation(
+                            target_pose=self.manipulated_location,
+                            context=self.context,
+                            arm=self.arm,
+                        ),
+                        context=self.context,
+                        floors=self.world.get_semantic_annotations_by_type(Floor),
+                        obstacle_clearance=self.obstacle_clearance,
+                    ),
+                ),
                 obstacle_clearance=self.obstacle_clearance,
             ),
-            MoveTorsoAction(torso_state=TorsoState.HIGH),
-            self.manipulation,
-            NavigateAction(planar_goal_pose=self.back_out_heading()),
+            self.create_manipulation(),
+            NavigateAction(planar_goal_pose=self.back_out_pose()),
             ParkArmsAction(arms=self.robot.all_arms),
-            MoveTorsoAction(torso_state=TorsoState.LOW),
         ]
 
-    def approach_pose(self) -> Pose2D:
+    def back_out_pose(self) -> Pose2D:
         """
-        :return: The pose one base radius behind :attr:`standing_pose`, seen from
-            :attr:`manipulated_location`, facing as the standing pose does.
-        """
-        # A standing pose right at the manipulated location leaves no direction to
-        # step back in; the step back then has no length and the robot drives there.
-        root = self.world.root
-        world_T_standing = self.world.transform(self.standing_pose.pose, root)
-        world_P_standing = world_T_standing.position
-        world_P_manipulated = self.world.transform(
-            self.manipulated_location, root
-        ).position
-        world_V_step_back = Vector3(
-            x=world_P_standing.x - world_P_manipulated.x,
-            y=world_P_standing.y - world_P_manipulated.y,
-            z=0,
-            reference_frame=root,
-        )
-        world_V_step_back.scale(self.robot.mobile_base.base_radius)
-        return Pose2D.from_pose(
-            Pose(
-                position=world_P_standing + world_V_step_back,
-                orientation=world_T_standing.orientation,
-                reference_frame=root,
-            )
-        )
-
-    def back_out_heading(self) -> Pose2D:
-        """
-        :return: The heading :attr:`back_out_distance` straight behind the robot,
-            relative to wherever the manipulation left it, with its front kept facing
-            the way it faces, so the arm moves away from what it manipulated.
+        :return: The pose :attr:`back_out_distance` straight behind the robot, relative
+            to wherever the manipulation leaves it, facing the way the robot faces.
         """
         mobile_base = self.robot.mobile_base
         base_P_back_out = Point3(reference_frame=self.robot.root) + (
@@ -326,10 +488,67 @@ class ManipulationAtStandingPoseAction(SequentialAction):
         )
 
 
+@dataclass(eq=False, repr=False, kw_only=True)
+class ApproachAndPickUpAction(ApproachAndManipulateAction):
+    """
+    Approaches :attr:`graspable` and picks it up where it stands by then, by the grasp
+    closest to the robot.
+    """
+
+    graspable: IsGraspable
+    """
+    The object to pick up.
+    """
+
+    @property
+    def manipulated_location(self) -> Pose:
+        return Pose(reference_frame=self.graspable.root)
+
+    def create_manipulation(self) -> Match:
+        return MoveAndPickUpTouchingAction.from_graspable_by_closest_grasps(
+            graspable=self.graspable,
+            arm=self.arm,
+            context=self.context,
+            free_floor_clearance=self.obstacle_clearance,
+        )
+
+
+@dataclass(eq=False, repr=False, kw_only=True)
+class ApproachAndPlaceAction(ApproachAndManipulateAction):
+    """
+    Carries :attr:`held_object` to :attr:`target_location` and puts it down there,
+    turned as it is held.
+    """
+
+    held_object: IsGraspable
+    """
+    The object to put down, held by :attr:`arm`.
+    """
+
+    target_location: Pose
+    """
+    Where to put the object down.
+    """
+
+    @property
+    def manipulated_location(self) -> Pose:
+        return self.target_location
+
+    def create_manipulation(self) -> Match:
+        return MoveAndPlaceAction.from_goal_pose(
+            goal_pose=self.target_location,
+            graspable=self.held_object,
+            arm=self.arm,
+            context=self.context,
+            place_type=YawKeepingPlaceAction,
+            free_floor_clearance=self.obstacle_clearance,
+        )
+
+
 # %% Resolving what a step names
 
 
-@dataclass
+@dataclass(kw_only=True)
 class WorldReferenceResolver:
     """
     Finds the places, objects and people the steps of a generated plan name in a world.
@@ -341,7 +560,7 @@ class WorldReferenceResolver:
     """
 
     def resolve_location(
-        self, location_type: type[SemanticAnnotation]
+        self, *, location_type: type[SemanticAnnotation]
     ) -> SemanticAnnotation:
         """
         :param location_type: The kind of place a step names.
@@ -355,6 +574,7 @@ class WorldReferenceResolver:
 
     def resolve_object(
         self,
+        *,
         object_name: str,
         action_type: ActionType,
         location: SemanticAnnotation | None,
@@ -370,13 +590,15 @@ class WorldReferenceResolver:
         if not isinstance(location, Room) or action_type == ActionType.PLACE:
             return self.world.get_semantic_annotation_by_name(object_name)
         object_type = SemanticAnnotationClassFinder().find(object_name)
-        objects_in_room = find_objects_in_room(object_type, type(location), self.world)
+        objects_in_room = find_objects_in_room(
+            object_type=object_type, room_type=type(location), world=self.world
+        )
         if not objects_in_room:
             raise ObjectNotInRoom(object_type=object_type, room=location)
         return objects_in_room[0]
 
     def resolve_person(
-        self, description: str, location: SemanticAnnotation | None
+        self, *, description: str, location: SemanticAnnotation | None
     ) -> Human:
         """
         :param description: The person as the step describes them, such as ``"person
@@ -390,20 +612,22 @@ class WorldReferenceResolver:
         people = (
             self.world.get_semantic_annotations_by_type(Human)
             if room is None
-            else find_objects_in_room(Human, type(room), self.world)
+            else find_objects_in_room(
+                object_type=Human, room_type=type(room), world=self.world
+            )
         )
         if not people:
             raise NoPersonFound(description=description, room=room)
         return people[0]
 
 
-# %% Finding free space
+# %% Finding a free place to put an object down
 
 
 @dataclass(kw_only=True)
 class FreeSpaceFinder:
     """
-    Finds free spots in a world for the robot to stand on and to put objects down on.
+    Finds free spots on the surfaces of a world to put objects down on.
     """
 
     world: World
@@ -417,31 +641,11 @@ class FreeSpaceFinder:
     the surface's edge.
     """
 
-    def standing_pose(self, location: SemanticAnnotation) -> Pose:
-        """
-        :param location: The place the robot is to stand at.
-        :return: A free spot for the robot's base: in ``location`` if it is a room, else
-            next to it.
-        :raises LocationWithoutBody: If ``location`` is neither a room nor has a body.
-        :raises NoFreeStandingPose: If no spot is free.
-        """
-        if isinstance(location, Room):
-            standing_pose = find_free_space_in_room(type(location), self.world)
-        elif isinstance(location, HasRootBody):
-            standing_pose = find_free_space_next_to(
-                robot_diameter=0.7, semantic_annotation=location
-            )
-        else:
-            raise LocationWithoutBody(location=location)
-        if standing_pose is None:
-            raise NoFreeStandingPose(location=location)
-        return standing_pose
-
     def placing_pose(
         self,
         *,
         location_type: type[SemanticAnnotation],
-        location: SemanticAnnotation,
+        location: Room | HasSupportingSurface,
         placed_object: HasRootBody,
         robot_position: Point3,
     ) -> Pose:
@@ -451,8 +655,8 @@ class FreeSpaceFinder:
         :param placed_object: The object to put down.
         :param robot_position: Where the robot is, whose side of a surface the object is
             put down on.
-        :return: Where to put the object down: on a table in a room, on the first free
-            surface of the named kind, or else on the spot next to the place.
+        :return: Where to put the object down: on a table in a room, else on the first
+            free surface of the named kind.
         :raises NoFreeTableInRoom: If no table in the named room has space.
         :raises NoFreeSurface: If no surface of the named kind has space.
         """
@@ -462,8 +666,6 @@ class FreeSpaceFinder:
                 placed_object=placed_object,
                 robot_position=robot_position,
             )
-        if not isinstance(location, HasSupportingSurface):
-            return self.standing_pose(location)
         free_pose = self.pose_on_first_free_surface(
             surfaces=self.world.get_semantic_annotations_by_type(location_type),
             placed_object=placed_object,
@@ -489,7 +691,9 @@ class FreeSpaceFinder:
         :raises NoFreeTableInRoom: If no table in the room has space for the object.
         """
         free_pose = self.pose_on_first_free_surface(
-            surfaces=find_objects_in_room(Table, room_type, self.world),
+            surfaces=find_objects_in_room(
+                object_type=Table, room_type=room_type, world=self.world
+            ),
             placed_object=placed_object,
             robot_position=robot_position,
         )
@@ -583,141 +787,6 @@ class FreeSpaceFinder:
         return Point3(x=center.x, y=edge_y, z=center.z, reference_frame=area_frame)
 
 
-# %% Manipulating at a reachable standing pose
-
-
-@dataclass(kw_only=True)
-class ManipulationPlanner:
-    """
-    Plans picking objects up and putting them down from where the robot of a plan can
-    reach them, with the robot's first arm.
-    """
-
-    context: StatechartContext
-    """
-    The context of the plan, whose robot manipulates the objects.
-    """
-
-    obstacle_clearance: float
-    """
-    How much further than its radius the base keeps away from the furniture on the way
-    to an object, in meters.
-    """
-
-    @property
-    def arm(self) -> Arm:
-        """
-        :return: The arm the robot manipulates with: its first one.
-        """
-        return self.context.require_extension(
-            extension_type=RobotAccess
-        ).robot.all_arms[0]
-
-    def pick_up(self, graspable: IsGraspable) -> ManipulationAtStandingPoseAction:
-        """
-        :param graspable: The object to pick up.
-        :return: A pick-up that drives to the standing pose closest to the object the
-            reachability costmap offers, and takes the object by the grasp closest to the robot
-            standing there that the gripper opens wide enough for.
-        :raises NoGraspFitsGripper: If every grasp is wider than the gripper opens.
-        """
-        arm = self.arm
-        standing_pose = self.standing_pose_on_floor(
-            ReachabilityLocation(
-                target_pose=Pose(reference_frame=graspable.root),
-                arm=arm,
-                context=self.context,
-                obstacle_clearance=self.obstacle_clearance,
-            )
-        )
-        grasps_closest_first = GraspsByCloseness(
-            graspable=graspable, standing_position=standing_pose, number_of_grasps=None
-        )()
-        fitting_grasp = next(
-            (
-                grasp
-                for grasp in grasps_closest_first
-                if grasp.width_along_closing_axis
-                <= arm.end_effector.separation_when_open
-            ),
-            None,
-        )
-        if fitting_grasp is None:
-            raise NoGraspFitsGripper(graspable=graspable, gripper=arm.end_effector)
-        return ManipulationAtStandingPoseAction(
-            standing_pose=standing_pose,
-            manipulated_location=Pose(reference_frame=graspable.root),
-            manipulation=MoveAndPickUpAction.from_standing_position(
-                standing_position=standing_pose, grasp=fitting_grasp, arm=arm
-            ),
-            arm=arm,
-            manipulated_object=graspable,
-            obstacle_clearance=self.obstacle_clearance,
-        )
-
-    def place(
-        self, held_object: IsGraspable, target_location: Pose
-    ) -> ManipulationAtStandingPoseAction:
-        """
-        :param held_object: The object to put down, held by :attr:`arm`.
-        :param target_location: Where to put the object down.
-        :return: A placing that carries the object to the standing pose closest to
-            ``target_location`` the reachability costmap offers and puts it down there,
-            turned as it is held.
-        """
-        arm = self.arm
-        standing_pose = self.standing_pose_on_floor(
-            ReachabilityLocation(
-                target_pose=target_location,
-                arm=arm,
-                context=self.context,
-                obstacle_clearance=self.obstacle_clearance,
-            )
-        )
-        return ManipulationAtStandingPoseAction(
-            standing_pose=standing_pose,
-            manipulated_location=target_location,
-            manipulation=MoveAndPlaceAction.from_standing_position(
-                standing_position=standing_pose,
-                graspable=held_object,
-                goal_pose=target_location,
-                arm=arm,
-                place_type=YawKeepingPlaceAction,
-            ),
-            arm=arm,
-            manipulated_object=held_object,
-            obstacle_clearance=self.obstacle_clearance,
-        )
-
-    def standing_pose_on_floor(self, location: ReachabilityLocation) -> Pose2D:
-        """
-        :param location: Where the robot can stand to reach its target.
-        :return: Of the candidates of ``location`` that lie over a floor, the one closest
-            to the target, so the arm reaches straight for it.
-        :raises NoStandingPoseOnFloor: If no candidate lies over a floor.
-        """
-        world = self.context.world
-        floors = world.get_semantic_annotations_by_type(Floor)
-        candidates_over_floor = [
-            candidate
-            for candidate in location
-            if any(
-                OverFloorPlan(pose=candidate.pose, floor=floor.root)()
-                for floor in floors
-            )
-        ]
-        if not candidates_over_floor:
-            raise NoStandingPoseOnFloor(target_pose=location.target_pose)
-        world_P_target = world.transform(location.target_pose, world.root).position
-        return min(
-            candidates_over_floor,
-            key=lambda candidate: numpy.linalg.norm(
-                world.transform(candidate.pose, world.root).position.to_np()[:2]
-                - world_P_target.to_np()[:2]
-            ),
-        )
-
-
 # %% Mapping each kind of step to an action
 
 
@@ -738,7 +807,28 @@ class ActionMapper:
     drives between the steps of the plan, in meters.
     """
 
-    def create_saying(self, text: str | None) -> TalkingAction:
+    @property
+    def robot(self) -> AbstractRobot:
+        """
+        :return: The robot of the plan.
+        """
+        return self.context.require_extension(extension_type=RobotAccess).robot
+
+    @property
+    def arm(self) -> Arm:
+        """
+        :return: The arm the robot manipulates with: its first one.
+        """
+        return self.robot.all_arms[0]
+
+    @property
+    def instruction_giver(self) -> Human:
+        """
+        :return: The person who gave the instruction.
+        """
+        return self.context.require_extension(extension_type=InstructionGiver).person
+
+    def create_saying(self, *, text: str | None) -> TalkingAction:
         """
         :param text: What the step says.
         :return: The robot saying ``text``.
@@ -748,81 +838,132 @@ class ActionMapper:
             raise MissingActionArgument(action=ActionType.SAY, argument=PayloadKey.TEXT)
         return TalkingAction(speaking_text=text)
 
-    def create_navigation(self, location: SemanticAnnotation | None) -> Match:
+    def create_navigation(
+        self, *, location: SemanticAnnotation | None
+    ) -> NavigateToPlaceAction:
         """
         :param location: The place the step goes to.
-        :return: Driving to a free spot for the robot at ``location``, around the
-            furniture and walls.
+        :return: Driving to a free spot for the robot at ``location``.
         :raises MissingActionArgument: If the step names no place.
         """
         if location is None:
             raise MissingActionArgument(
                 action=ActionType.NAVIGATE, argument=PayloadKey.LOCATION
             )
-        return a(PathPlanningNavigateAction)(
-            planar_goal_pose=Pose2D.from_pose(
-                FreeSpaceFinder(world=self.context.world).standing_pose(location)
-            ),
+        return NavigateToPlaceAction(
+            place=self.place_with_body(location=location),
             obstacle_clearance=self.obstacle_clearance,
         )
 
     def create_pick_up(
-        self, named_object: HasRootBody | None
-    ) -> ManipulationAtStandingPoseAction:
+        self, *, named_object: HasRootBody | None
+    ) -> ApproachAndPickUpAction:
         """
         :param named_object: The object the step picks up.
-        :return: Picking ``named_object`` up from where the robot reaches it.
+        :return: Picking ``named_object`` up where it stands once the robot is close.
         """
-        graspable = self.carried_object(ActionType.PICK_UP, named_object)
-        return ManipulationPlanner(
-            context=self.context, obstacle_clearance=self.obstacle_clearance
-        ).pick_up(graspable)
+        return ApproachAndPickUpAction(
+            graspable=self.carried_object(
+                action_type=ActionType.PICK_UP, named_object=named_object
+            ),
+            arm=self.arm,
+            obstacle_clearance=self.obstacle_clearance,
+        )
 
     def create_placing(
         self,
+        *,
         named_object: HasRootBody | None,
         location_type: type[SemanticAnnotation] | None,
         location: SemanticAnnotation | None,
-    ) -> ManipulationAtStandingPoseAction:
+    ) -> ApproachAndPlaceAction:
         """
         :param named_object: The object the step puts down.
         :param location_type: The kind of place the step names.
         :param location: The place the step puts the object down at.
-        :return: Putting ``named_object`` down at a free spot at ``location``.
+        :return: Putting ``named_object`` down at a free spot at ``location``: on a
+            surface, see :meth:`FreeSpaceFinder.placing_pose`, else on the floor where
+            the robot would stand next to it.
         :raises MissingActionArgument: If the step names no place.
         """
-        held_object = self.carried_object(ActionType.PLACE, named_object)
+        held_object = self.carried_object(
+            action_type=ActionType.PLACE, named_object=named_object
+        )
         if location is None:
             raise MissingActionArgument(
                 action=ActionType.PLACE, argument=PayloadKey.LOCATION
             )
-        target_location = FreeSpaceFinder(world=self.context.world).placing_pose(
-            location_type=location_type,
-            location=location,
-            placed_object=held_object,
-            robot_position=self.context.require_extension(
-                extension_type=RobotAccess
-            ).robot.root.global_pose.position,
+        if not isinstance(location, Room | HasSupportingSurface):
+            return self.place_at(
+                held_object=held_object,
+                target_location=NavigateToPlaceAction.free_standing_pose(
+                    place=self.place_with_body(location=location),
+                    robot=self.robot,
+                    obstacle_clearance=self.obstacle_clearance,
+                ).pose,
+            )
+        return self.place_at(
+            held_object=held_object,
+            target_location=FreeSpaceFinder(world=self.context.world).placing_pose(
+                location_type=location_type,
+                location=location,
+                placed_object=held_object,
+                robot_position=self.robot.root.global_pose.position,
+            ),
         )
-        return ManipulationPlanner(
-            context=self.context, obstacle_clearance=self.obstacle_clearance
-        ).place(held_object, target_location)
+
+    def place_at(
+        self, *, held_object: IsGraspable, target_location: Pose
+    ) -> ApproachAndPlaceAction:
+        """
+        :param held_object: The object to put down, held by :attr:`arm`.
+        :param target_location: Where to put the object down.
+        :return: Carrying ``held_object`` to ``target_location`` and putting it down.
+        """
+        return ApproachAndPlaceAction(
+            held_object=held_object,
+            target_location=target_location,
+            arm=self.arm,
+            obstacle_clearance=self.obstacle_clearance,
+        )
 
     def create_finding(
-        self, named_object: HasRootBody | None, person: Human | None
-    ) -> Action:
+        self,
+        *,
+        object_type: type[SemanticAnnotation] | None,
+        person: Human | None,
+        room: Room | None,
+    ) -> SearchRoomAction | FindPersonAction:
         """
-        :param named_object: The object the step looks for, if any.
+        :param object_type: The kind of object the step looks for, if any.
         :param person: The person the step looks for, if any.
-        :return: Driving to the object, else to the person, asking the perception to
-            detect them if the context lets it.
+        :param room: The room to search for the object, if the step or the plan gives
+            one.
+        :return: Searching ``room``, else the first room an object of the kind stands
+            in, for an object of the kind; else driving to the person, asking the
+            perception to detect them if the context lets it.
         :raises NothingToFind: If the step looks for neither.
+        :raises NoRoomToSearch: If no room is given and no object of the kind stands in
+            one.
         """
-        # TODO: FIND currently only a placeholder, only works with objects already in the SemDT, find action has
-        #  to be implemented first to completely implement this feature
-        if named_object is not None:
-            return NavigateAction(
-                planar_goal_pose=Pose2D.from_pose(named_object.root.global_pose)
+        if object_type is not None:
+            searched_room = room or next(
+                (
+                    object_room
+                    for found_object in self.context.world.get_semantic_annotations_by_type(
+                        object_type
+                    )
+                    if (object_room := find_the_room_of_an_object(found_object))
+                    is not None
+                ),
+                None,
+            )
+            if searched_room is None:
+                raise NoRoomToSearch(object_type=object_type)
+            return SearchRoomAction(
+                object_type=object_type,
+                room=searched_room,
+                obstacle_clearance=self.obstacle_clearance,
             )
         if person is None:
             raise NothingToFind()
@@ -833,9 +974,45 @@ class ActionMapper:
             obstacle_clearance=self.obstacle_clearance,
         )
 
+    def create_giving(self, *, person: Human | None) -> FindPersonAction:
+        """
+        .. warning:: The robot does not hand over what it is to give.
+
+        :param person: The person the step gives something to.
+        :return: Driving to ``person``, see :meth:`create_finding`.
+        :raises MissingActionArgument: If the step names nobody.
+        """
+        if person is None:
+            raise MissingActionArgument(
+                action=ActionType.GIVE, argument=PayloadKey.PERSON
+            )
+        logging.getLogger(__name__).warning(
+            "Handing over is not supported: the robot only drives to %s", person.name
+        )
+        return self.create_finding(object_type=None, person=person, room=None)
+
+    def create_return_to_instruction_giver(self) -> FindPersonAction:
+        """
+        :return: Driving in front of :attr:`instruction_giver`, who needs no detecting.
+        """
+        return FindPersonAction(
+            person=self.instruction_giver, obstacle_clearance=self.obstacle_clearance
+        )
+
+    @staticmethod
+    def place_with_body(*, location: SemanticAnnotation) -> Room | HasRootBody:
+        """
+        :param location: The place a step names.
+        :return: ``location``, which is a room or has a body to stand next to.
+        :raises LocationWithoutBody: If ``location`` is neither.
+        """
+        if not isinstance(location, Room | HasRootBody):
+            raise LocationWithoutBody(location=location)
+        return location
+
     @staticmethod
     def carried_object(
-        action_type: ActionType, named_object: HasRootBody | None
+        *, action_type: ActionType, named_object: HasRootBody | None
     ) -> IsGraspable:
         """
         :param action_type: The kind of action that picks up or puts down the object.
@@ -854,16 +1031,15 @@ class ActionMapper:
 # %% Plans
 
 
-@dataclass
+@dataclass(kw_only=True)
 class PlannedAction:
     """
     One step of a generated plan, as the command generator described it.
     """
 
-    action: Action | Match
+    action: Action
     """
-    What the robot does in this step, as an action or as a statement grounded when the
-    step starts.
+    What the robot does in this step.
     """
 
     text: str | None = None
@@ -873,7 +1049,7 @@ class PlannedAction:
 
     location: SemanticAnnotation | None = None
     """
-    The named place the step goes to, places at or opens.
+    The named place the step goes to, places at, searches or looks at.
     """
 
     object_annotation: HasRootBody | None = None
@@ -898,16 +1074,16 @@ class PlannedAction:
         for located in (self.location, self.object_annotation):
             if not isinstance(located, HasRootBody):
                 continue
-            room = find_objects_room(located)
+            room = find_the_room_of_an_object(located)
             return None if room is None else type(room)
         return None
 
     @classmethod
     def from_json(
         cls,
+        *,
         data: dict[str, str],
         context: StatechartContext,
-        *,
         room_gone_to: Room | None = None,
     ) -> Self:
         """
@@ -915,7 +1091,8 @@ class PlannedAction:
         :param context: The context of the plan the action runs in, whose robot performs
             it in its world.
         :param room_gone_to: The room the plan sent the robot to before this action, in
-            which a person is searched for if the action names no place.
+            which a person is searched for if the action names no place, and an object
+            if it names no room.
         :return: The action it describes.
         :raises MissingActionArgument: If the action lacks an argument its kind needs.
         :raises UnmappedActionType: If the robot cannot perform this kind of action.
@@ -924,7 +1101,7 @@ class PlannedAction:
         if action_name not in ActionType:
             raise UnmappedActionType(action=action_name)
         action_type = ActionType(action_name)
-        resolver = WorldReferenceResolver(context.world)
+        resolver = WorldReferenceResolver(world=context.world)
         location_name = data.get(PayloadKey.LOCATION)
         location_type = (
             None
@@ -932,20 +1109,26 @@ class PlannedAction:
             else SemanticAnnotationClassFinder().find_place(location_name)
         )
         location = (
-            None if location_type is None else resolver.resolve_location(location_type)
+            None
+            if location_type is None
+            else resolver.resolve_location(location_type=location_type)
         )
         object_name = data.get(PayloadKey.OBJECT)
         named_object = (
-            None
-            if object_name is None
-            else resolver.resolve_object(object_name, action_type, location)
+            resolver.resolve_object(
+                object_name=object_name, action_type=action_type, location=location
+            )
+            if object_name is not None
+            and action_type in (ActionType.PICK_UP, ActionType.PLACE)
+            else None
         )
         person_description = data.get(PayloadKey.PERSON)
         person = (
             None
             if person_description is None
             else resolver.resolve_person(
-                person_description, room_gone_to if location is None else location
+                description=person_description,
+                location=room_gone_to if location is None else location,
             )
         )
         text = data.get(PayloadKey.TEXT)
@@ -953,65 +1136,244 @@ class PlannedAction:
         mapper = ActionMapper(context=context)
         match action_type:
             case ActionType.SAY:
-                action = mapper.create_saying(text)
+                action = mapper.create_saying(text=text)
             case ActionType.NAVIGATE:
-                action = mapper.create_navigation(location)
+                action = mapper.create_navigation(location=location)
             case ActionType.PICK_UP:
-                action = mapper.create_pick_up(named_object)
+                action = mapper.create_pick_up(named_object=named_object)
             case ActionType.PLACE:
-                action = mapper.create_placing(named_object, location_type, location)
+                action = mapper.create_placing(
+                    named_object=named_object,
+                    location_type=location_type,
+                    location=location,
+                )
             case ActionType.FIND:
-                action = mapper.create_finding(named_object, person)
+                action = mapper.create_finding(
+                    object_type=(
+                        None
+                        if object_name is None
+                        else SemanticAnnotationClassFinder().find(object_name)
+                    ),
+                    person=person,
+                    room=location if isinstance(location, Room) else room_gone_to,
+                )
+            case ActionType.GIVE:
+                action = mapper.create_giving(person=person)
             case _:
                 raise UnmappedActionType(action=action_name)
 
         return cls(
             action=action,
             text=text,
-            location=location,
+            location=action.room if isinstance(action, SearchRoomAction) else location,
             object_annotation=named_object,
             person=person,
         )
 
 
-@dataclass
+@dataclass(kw_only=True)
 class GeneratedPlan:
     """
     The actions that carry out one task of a command.
     """
 
-    actions: list[PlannedAction]
+    actions: list[PlannedAction] = field(default_factory=list)
     """
     The actions in the order the robot performs them.
     """
+
+    @property
+    def room_gone_to(self) -> Room | None:
+        """
+        :return: The room the plan last sent the robot to, unless it has since gone to a
+            place or object.
+        """
+        for planned_action in reversed(self.actions):
+            if (
+                isinstance(planned_action.location, Room)
+                and planned_action.object_annotation is None
+            ):
+                return planned_action.location
+            if (
+                planned_action.location is not None
+                or planned_action.object_annotation is not None
+            ):
+                return None
+        return None
 
     @classmethod
     def from_json(
         cls, *, data: list[dict[str, str]], context: StatechartContext
     ) -> Self:
         """
-        A person is searched for in the room the plan last sent the robot to, unless the
-        step names a place or the plan has since gone to a place or object.
-
-        :param data: The actions of one generated plan.
+        :param data: The steps of one generated plan.
         :param context: The context the plan runs in.
-        :return: The plan they describe.
+        :return: The plan of the actions the robot performs for them, see
+            :meth:`add_step`.
         """
-        actions: list[PlannedAction] = []
-        room_gone_to: Room | None = None
-        for action_data in data:
-            action = PlannedAction.from_json(
-                action_data, context, room_gone_to=room_gone_to
+        plan = cls()
+        for step in data:
+            plan.add_step(step=step, context=context)
+        return plan
+
+    def add_step(self, *, step: dict[str, str], context: StatechartContext) -> None:
+        """
+        Append the actions the robot performs for one step. A step that names ``me``
+        returns to the instruction giver, then only says what it says; a step finding
+        something no class is named like looks at the furniture the plan went to.
+
+        :param step: The step, which names a person only in the room the plan last went
+            to unless it names a place.
+        :param context: The context the plan runs in.
+        """
+        mapper = ActionMapper(context=context)
+        giver = PersonReference.INSTRUCTION_GIVER
+        if giver.is_named_in_step(step=step):
+            self.return_to_instruction_giver(mapper=mapper)
+            if step[PayloadKey.ACTION] != ActionType.SAY:
+                return
+            step = {key: value for key, value in step.items() if value != giver}
+        elif self.finds_unknown_object(step=step):
+            self.look_at_last_place(object_name=step[PayloadKey.OBJECT])
+            return
+        if (
+            step[PayloadKey.ACTION] == ActionType.SAY
+            and step.get(PayloadKey.TEXT) == SpokenText.RESULT
+        ):
+            search = next(
+                (
+                    action.action
+                    for action in reversed(self.actions)
+                    if isinstance(action.action, SearchRoomAction)
+                ),
+                None,
             )
-            actions.append(action)
-            if isinstance(action.location, Room) and action.object_annotation is None:
-                room_gone_to = action.location
-            elif action.location is not None or action.object_annotation is not None:
-                room_gone_to = None
-        return cls(actions=actions)
+            self.actions.append(
+                PlannedAction(
+                    action=(
+                        ReportSearchResultAction(search=search)
+                        if search is not None
+                        else TalkingAction(speaking_text=SpokenText.NO_RESULT)
+                    ),
+                    text=SpokenText.RESULT,
+                )
+            )
+            return
+        planned_action = PlannedAction.from_json(
+            data=step, context=context, room_gone_to=self.room_gone_to
+        )
+        if step[PayloadKey.ACTION] == ActionType.PICK_UP:
+            graspable = planned_action.object_annotation
+            search = mapper.create_finding(
+                object_type=type(graspable),
+                person=None,
+                room=(
+                    planned_action.location
+                    if isinstance(planned_action.location, Room)
+                    else self.room_gone_to or find_the_room_of_an_object(graspable)
+                ),
+            )
+            if not (
+                self.actions
+                and isinstance(self.actions[-1].action, SearchRoomAction)
+                and self.actions[-1].action.object_type is search.object_type
+                and self.actions[-1].action.room is search.room
+            ):
+                self.actions.append(PlannedAction(action=search, location=search.room))
+        self.actions.append(planned_action)
+
+    @staticmethod
+    def finds_unknown_object(*, step: dict[str, str]) -> bool:
+        """
+        :param step: One step of a generated plan.
+        :return: Whether the step finds an object no class is named like, such as
+            ``what``.
+        """
+        if step[PayloadKey.ACTION] != ActionType.FIND or PayloadKey.OBJECT not in step:
+            return False
+        finder = SemanticAnnotationClassFinder()
+        object_name = step[PayloadKey.OBJECT]
+        return not (
+            finder.classes_named(object_name)
+            or finder.concrete_classes_containing(object_name)
+        )
+
+    def look_at_last_place(self, *, object_name: str) -> None:
+        """
+        Append looking at the place the plan last named, if it has a body to look at.
+
+        :param object_name: What the robot was to find there.
+        """
+        place = next(
+            (
+                planned_action.location
+                for planned_action in reversed(self.actions)
+                if planned_action.location is not None
+            ),
+            None,
+        )
+        logger = logging.getLogger(__name__)
+        if not isinstance(place, HasRootBody):
+            logger.warning("No furniture to look at for %r", object_name)
+            return
+        logger.warning(
+            "Looking at %s for %r without recognizing objects", place.name, object_name
+        )
+        self.actions.append(
+            PlannedAction(
+                action=FaceAtAction(look_target=Pose(reference_frame=place.root)),
+                location=place,
+            )
+        )
+
+    def return_to_instruction_giver(self, *, mapper: ActionMapper) -> None:
+        """
+        Append driving back to the instruction giver, unless the plan just did.
+
+        :param mapper: The mapper of the plan's steps.
+        """
+        giver = mapper.instruction_giver
+        if (
+            self.actions
+            and self.actions[-1].person is giver
+            and isinstance(self.actions[-1].action, FindPersonAction)
+        ):
+            return
+        self.actions.append(self.planned_return_to_instruction_giver(mapper=mapper))
+
+    def return_to_instruction_giver_before_report(
+        self, *, mapper: ActionMapper
+    ) -> None:
+        """
+        Insert driving back to the instruction giver at the end, before reporting
+        :attr:`SpokenText.RESULT` if the plan ends with it.
+
+        :param mapper: The mapper of the plan's steps.
+        """
+        reports_result = bool(self.actions) and (
+            self.actions[-1].text == SpokenText.RESULT
+        )
+        self.actions.insert(
+            len(self.actions) - int(reports_result),
+            self.planned_return_to_instruction_giver(mapper=mapper),
+        )
+
+    @staticmethod
+    def planned_return_to_instruction_giver(*, mapper: ActionMapper) -> PlannedAction:
+        """
+        :param mapper: The mapper of the plan's steps.
+        :return: Driving back to the instruction giver, performed in the room they are
+            in.
+        """
+        giver = mapper.instruction_giver
+        return PlannedAction(
+            action=mapper.create_return_to_instruction_giver(),
+            location=find_the_room_of_an_object(giver),
+            person=giver,
+        )
 
     def to_command(
-        self, instruction: str, fallback_room_types: set[type[Room]]
+        self, *, instruction: str, fallback_room_types: set[type[Room]]
     ) -> Command:
         """
         :param instruction: The command as the operator spoke it.
@@ -1022,7 +1384,7 @@ class GeneratedPlan:
             already is joins the step around it, or the first step if it leads.
         """
         steps: list[Step] = []
-        leading_actions: list[Action | Match] = []
+        leading_actions: list[Action] = []
         for planned_action in self.actions:
             room_type = planned_action.room_type
             if steps and (room_type is None or steps[-1].rooms == {room_type}):
@@ -1043,7 +1405,7 @@ class GeneratedPlan:
         return Command(instruction=instruction, steps=steps)
 
 
-@dataclass
+@dataclass(kw_only=True)
 class GeneratedCommand:
     """
     A spoken command together with the plans the command generator derived from it.
@@ -1061,18 +1423,36 @@ class GeneratedCommand:
 
     @classmethod
     def from_json(
-        cls, data: dict[str, Any], instruction: str, context: StatechartContext
+        cls, *, data: dict[str, Any], instruction: str, context: StatechartContext
     ) -> Self:
         """
+        If only the instruction says ``me``, the robot returns to the instruction giver
+        at the end, see :meth:`GeneratedPlan.return_to_instruction_giver_before_report`.
+
         :param data: The command generator's JSON payload.
         :param instruction: The command as the operator spoke it.
         :param context: The context of the plan the command runs in.
         :return: The command it describes.
         """
-        return cls(
+        steps_of_plans = data[PayloadKey.PLANS]
+        command = cls(
             instruction=instruction,
             plans=[
-                GeneratedPlan.from_json(data=plan, context=context)
-                for plan in data[PayloadKey.PLANS]
+                GeneratedPlan.from_json(data=steps, context=context)
+                for steps in steps_of_plans
             ],
         )
+        giver = PersonReference.INSTRUCTION_GIVER
+        if (
+            command.plans
+            and giver.is_spoken_in(instruction=instruction)
+            and not any(
+                giver.is_named_in_step(step=step)
+                for steps in steps_of_plans
+                for step in steps
+            )
+        ):
+            command.plans[-1].return_to_instruction_giver_before_report(
+                mapper=ActionMapper(context=context)
+            )
+        return command

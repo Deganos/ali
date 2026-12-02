@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from coraplex.plans.executors import PlanExecutor, RealRobotPlanExecutor
+from coraplex.locations.kitchen_lab import KitchenLabMap
 from coraplex.pumas_navigation import PumasNavigation
 from demo import KitchenToSofaDemonstration
 from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix
@@ -32,9 +33,7 @@ class PumasKitchenToSofaDemonstration(KitchenToSofaDemonstration):
     """
 
     map_T_scene: HomogeneousTransformationMatrix = field(
-        default_factory=lambda: HomogeneousTransformationMatrix.from_xyz_rpy(
-            x=0.44, y=0.14, yaw=-0.058
-        )
+        default_factory=lambda: KitchenLabMap().scene_pose
     )
     """
     Where the kitchen lies in the map frame of the laser map ``apartment_master1``,

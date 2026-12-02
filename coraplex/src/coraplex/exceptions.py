@@ -20,11 +20,10 @@ if TYPE_CHECKING:
     from coraplex.robot_plans.task_definitions import Command
     from cramph.node import StatechartNode
     from krrood_spatial_math.spatial_types import Pose
-    from semantic_digital_twin.robots.robot_parts import AbstractRobot, Arm, EndEffector
+    from semantic_digital_twin.robots.robot_parts import AbstractRobot, Arm
     from semantic_digital_twin.semantic_annotations.mixins import (
         HasRootBody,
         HasSupportingSurface,
-        IsGraspable,
     )
     from semantic_digital_twin.semantic_annotations.semantic_annotations import Room
     from semantic_digital_twin.world_description.world_entity import (
@@ -33,6 +32,24 @@ if TYPE_CHECKING:
 
 
 # %% plan execution
+@dataclass(kw_only=True)
+class SpeechSubscriberMissing(DataclassException):
+    """
+    The text-to-speech topic has no subscriber when a demonstration starts.
+    """
+
+    topic: str
+    """
+    The topic on which the demonstration sends speech.
+    """
+
+    def error_message(self) -> str:
+        return f"No text-to-speech subscriber is available on {self.topic}."
+
+    def suggest_correction(self) -> str:
+        return "Start the text-to-speech node and check the ROS network."
+
+
 @dataclass
 class PlanNotCompiled(DataclassException):
     """
@@ -645,7 +662,7 @@ class ObjectNotGraspable(DataclassException):
         return "Name an object the robot can carry."
 
 
-@dataclass
+@dataclass(kw_only=True)
 class NothingToFind(DataclassException):
     """
     Raised when a finding step names neither an object nor a person.
@@ -661,7 +678,29 @@ class NothingToFind(DataclassException):
         )
 
 
-@dataclass
+@dataclass(kw_only=True)
+class NoRoomToSearch(DataclassException):
+    """
+    Raised when a finding step names no room, the plan has gone to none before it, and
+    no object of the kind it looks for stands in a room either.
+    """
+
+    object_type: type[SemanticAnnotation]
+    """
+    The kind of object the step looks for.
+    """
+
+    def error_message(self) -> str:
+        return (
+            f"No room is known to search for a {self.object_type.__name__}: the step "
+            f"names none, the plan has gone to none and no such object stands in one."
+        )
+
+    def suggest_correction(self) -> str:
+        return "Name the room to search in the 'find' action, or go to it before."
+
+
+@dataclass(kw_only=True)
 class NoPersonFound(DataclassException):
     """
     Raised when a step looks for a person where there is none.
@@ -767,50 +806,3 @@ class NoFreeSurface(DataclassException):
 
     def suggest_correction(self) -> str:
         return "Clear a surface of that kind, or name another placing location."
-
-
-@dataclass
-class NoStandingPoseOnFloor(DataclassException):
-    """
-    Raised when the robot can reach a target only from poses that lie over no floor.
-    """
-
-    target_pose: Pose
-    """
-    The pose the robot was to reach.
-    """
-
-    def error_message(self) -> str:
-        return f"No pose over a floor lets the robot reach {self.target_pose}."
-
-    def suggest_correction(self) -> str:
-        return "Choose a target the robot can reach from inside the building."
-
-
-# %% mapping generated commands: picking up
-
-
-@dataclass
-class NoGraspFitsGripper(DataclassException):
-    """
-    Raised when every grasp an object offers is wider than the gripper opens.
-    """
-
-    graspable: IsGraspable
-    """
-    The object none of whose grasps fits.
-    """
-
-    gripper: EndEffector
-    """
-    The gripper that was to take hold of it.
-    """
-
-    def error_message(self) -> str:
-        return (
-            f"No grasp of '{self.graspable.name}' fits {self.gripper.name}, which opens "
-            f"only {self.gripper.separation_when_open:.3f} m wide."
-        )
-
-    def suggest_correction(self) -> str:
-        return "Pick up a narrower object, or use a robot whose gripper opens wider."

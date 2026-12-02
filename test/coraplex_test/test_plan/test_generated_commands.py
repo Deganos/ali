@@ -6,24 +6,22 @@ from __future__ import annotations
 
 # %% Imports
 import json
-from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy
 import pytest
-from typing_extensions import Any, Callable, Iterator
+from typing_extensions import Any
 
 from krrood.patterns.path_enumeration import PathEnumeration
 
-from coraplex.robot_plans import generated_commands
 from coraplex.exceptions import (
     LocationNotInWorld,
     LocationWithoutBody,
     MissingActionArgument,
     NoFreeTableInRoom,
-    NoGraspFitsGripper,
-    NoStandingPoseOnFloor,
     NoPersonFound,
+    NoRoomToSearch,
     NothingToFind,
     ObjectNotGraspable,
     ObjectNotInRoom,
@@ -34,34 +32,39 @@ from coraplex.robot_plans.generated_commands import (
     ActionType,
     DetectedObjectType,
     FindPersonAction,
+    FreeSpaceFinder,
     GeneratedCommand,
     GeneratedPlan,
-    ManipulationAtStandingPoseAction,
-    FreeSpaceFinder,
-    ManipulationPlanner,
+    InstructionGiver,
+    MoveAndPickUpTouchingAction,
+    NavigateToPlaceAction,
     PayloadKey,
+    PersonDetection,
+    PersonReference,
     PlannedAction,
+    SpokenText,
     WorldReferenceResolver,
 )
 from coraplex.perception import RoboKudoQuery, RoboKudoQueryTask
 from coraplex.robot_plans.actions.base import Action
+from coraplex.robot_plans.actions.composite.searching import SearchRoomAction
 from coraplex.robot_plans.actions.composite.transporting import (
-    MoveAndPickUpAction,
     MoveAndPlaceAction,
 )
+from coraplex.robot_plans.actions.composite.facing import FaceAndLookAtAction
 from coraplex.robot_plans.actions.core.navigation import (
     FaceAtAction,
+    GetReadyToDriveAction,
+    LookAtAction,
     NavigateAction,
     PathPlanningNavigateAction,
 )
+from coraplex.robot_plans.actions.core.pick_up import PickUpAction
+from coraplex.robot_plans.actions.core.robot_body import ParkArmsAction
 from coraplex.robot_plans.actions.core.placing import YawKeepingPlaceAction
-from coraplex.robot_plans.actions.core.robot_body import MoveTorsoAction, ParkArmsAction
 from coraplex.robot_plans.actions.core.talking import TalkingAction
-from semantic_digital_twin.datastructures.definitions import TorsoState
 from cramph.context import ContextExtension, StatechartContext
-from cramph.node import StatechartNode
 from cramph.statechart import Statechart
-from krrood.entity_query_language.query.match import Match
 from krrood_spatial_math.spatial_types import (
     HomogeneousTransformationMatrix,
     Point3,
@@ -72,7 +75,10 @@ from coraplex.plans.context_extensions import RobotAccess
 from coraplex.robot_plans.transformation_by_room import RoomVisitPlanner
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
 from semantic_digital_twin.reasoning.predicates import OverFloorPlan
-from semantic_digital_twin.reasoning.queries import find_objects_in_room
+from semantic_digital_twin.reasoning.queries import (
+    find_objects_in_room,
+    find_the_room_of_an_object,
+)
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.robots.robot_parts import AbstractRobot
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
@@ -190,26 +196,6 @@ def fallback_room_types() -> set[type[Room]]:
 # %% Test helpers
 
 
-@dataclass
-class FixedStandingCandidates:
-    """
-    Stands in for a reachability costmap by offering fixed standing poses for a target.
-    """
-
-    target_pose: Pose
-    """
-    The pose the robot is to reach.
-    """
-
-    candidates: list[Pose2D]
-    """
-    The poses the robot could stand at, best first.
-    """
-
-    def __iter__(self) -> Iterator[Pose2D]:
-        return iter(self.candidates)
-
-
 def saying(text: str, location: Room | None = None) -> PlannedAction:
     """
     :param text: What the robot says.
@@ -230,7 +216,9 @@ def test_actions_keep_their_order_and_fields(
     """
     The actions of a plan keep the order, the kinds and the locations they were given in.
     """
-    command = GeneratedCommand.from_json(payload, "go there", context)
+    command = GeneratedCommand.from_json(
+        data=payload, instruction="go there", context=context
+    )
     plan = command.plans[0]
     say = payload[PayloadKey.PLANS][0][0]
     [kitchen_annotation] = context.world.get_semantic_annotations_by_type(Kitchen)
@@ -239,9 +227,9 @@ def test_actions_keep_their_order_and_fields(
     )
     talking, *drives = [action.action for action in plan.actions]
     assert type(talking) is TalkingAction
-    assert [drive._type_ for drive in drives] == [
-        PathPlanningNavigateAction,
-        PathPlanningNavigateAction,
+    assert [type(drive) for drive in drives] == [
+        NavigateToPlaceAction,
+        NavigateToPlaceAction,
     ]
     assert plan.actions[0].action.speaking_text == say[PayloadKey.TEXT]
     assert [action.location for action in plan.actions] == [
@@ -258,13 +246,12 @@ def test_navigation_keeps_the_obstacle_clearance_from_furniture(
     Each navigation of a plan keeps the plan's obstacle clearance from the furniture,
     so the robot does not graze it on the way.
     """
-    command = GeneratedCommand.from_json(payload, "go there", context)
+    command = GeneratedCommand.from_json(
+        data=payload, instruction="go there", context=context
+    )
     drives = command.plans[0].actions[1:]
     for drive in drives:
-        assert (
-            drive.action._kwargs_["obstacle_clearance"]
-            == ActionMapper.obstacle_clearance
-        )
+        assert drive.action.obstacle_clearance == ActionMapper.obstacle_clearance
 
 
 def test_command_keeps_the_spoken_instruction(
@@ -273,40 +260,68 @@ def test_command_keeps_the_spoken_instruction(
     """
     The command remembers the instruction its plans were written for.
     """
-    command = GeneratedCommand.from_json(payload, "go there", context)
+    command = GeneratedCommand.from_json(
+        data=payload, instruction="go there", context=context
+    )
     assert command.instruction == "go there"
 
 
-def test_navigation_drives_to_a_free_standing_pose_at_each_location(
-    payload: dict[str, Any], context: StatechartContext
+def test_navigation_drives_to_free_floor_in_each_room_it_names(
+    payload: dict[str, Any], context_with_robot: StatechartContext
 ) -> None:
     """
-    Each navigation drives to the free spot for the robot at the location it names.
+    Each navigation to a room drives, torso lowered, to a spot on the room's floor where
+    the base keeps the plan's obstacle clearance, as the path to it does.
     """
-    command = GeneratedCommand.from_json(payload, "go there", context)
-    drives = command.plans[0].actions[1:]
-    for drive in drives:
-        expected_target = FreeSpaceFinder(world=context.world).standing_pose(
-            drive.location
+    command = GeneratedCommand.from_json(
+        data=payload, instruction="go there", context=context_with_robot
+    )
+    world = context_with_robot.world
+    robot = context_with_robot.require_extension(extension_type=RobotAccess).robot
+    for planned_action in command.plans[0].actions[1:]:
+        navigation = planned_action.action
+        Statechart(context=context_with_robot).add_node(node=navigation)
+        getting_ready, drive = navigation.create_steps()
+        free_space = planned_action.location.floor.navigable_space(
+            robot=robot, margin=navigation.obstacle_clearance
         )
-        target = drive.action._kwargs_["planar_goal_pose"]
-        assert numpy.allclose(target.to_np(), Pose2D.from_pose(expected_target).to_np())
+        goal = drive._kwargs_["planar_goal_pose"]
+        assert isinstance(getting_ready, GetReadyToDriveAction)
+        assert drive._type_ is PathPlanningNavigateAction
+        assert free_space.is_free(
+            point=world.transform(
+                goal.position, free_space.search_space.reference_frame
+            )
+        )
 
 
-def test_finding_an_object_drives_to_the_object(
-    payload: dict[str, Any], context: StatechartContext
+def test_navigation_to_furniture_stands_on_free_floor_facing_it(
+    context_with_robot: StatechartContext,
 ) -> None:
     """
-    Finding an object the world already holds drives to where the object stands.
+    A navigation to furniture drives to free floor next to it, facing it.
     """
-    command = GeneratedCommand.from_json(payload, "go there", context)
-    finding = command.plans[1].actions[1]
-    apple = context.world.get_semantic_annotation_by_name("apple")
-    assert isinstance(finding.action, NavigateAction)
-    assert finding.object_annotation is apple
-    assert numpy.allclose(
-        finding.action.planar_goal_pose.to_np(),
-        Pose2D.from_pose(apple.root.global_pose).to_np(),
+    navigation = PlannedAction.from_json(
+        data={PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "table"},
+        context=context_with_robot,
+    )
+    world = context_with_robot.world
+    robot = context_with_robot.require_extension(extension_type=RobotAccess).robot
+    Statechart(context=context_with_robot).add_node(node=navigation.action)
+    _, drive = navigation.action.create_steps()
+    goal = drive._kwargs_["planar_goal_pose"]
+    table_position = navigation.location.root.global_pose.position
+    free_space = find_the_room_of_an_object(navigation.location).floor.navigable_space(
+        robot=robot, margin=navigation.action.obstacle_clearance
+    )
+    assert free_space.is_free(
+        point=world.transform(goal.position, free_space.search_space.reference_frame)
+    )
+    assert float(goal.yaw) == pytest.approx(
+        numpy.arctan2(
+            float(table_position.y) - float(goal.y),
+            float(table_position.x) - float(goal.x),
+        )
     )
 
 
@@ -319,7 +334,9 @@ def test_action_kind_not_mapped_yet_raises(context: StatechartContext) -> None:
     action.
     """
     with pytest.raises(UnmappedActionType):
-        PlannedAction.from_json({PayloadKey.ACTION: ActionType.OPEN}, context)
+        PlannedAction.from_json(
+            data={PayloadKey.ACTION: ActionType.OPEN}, context=context
+        )
 
 
 def test_unknown_action_kind_raises(context: StatechartContext) -> None:
@@ -327,7 +344,7 @@ def test_unknown_action_kind_raises(context: StatechartContext) -> None:
     A kind of step the command generator made up is rejected.
     """
     with pytest.raises(UnmappedActionType):
-        PlannedAction.from_json({PayloadKey.ACTION: "dance"}, context)
+        PlannedAction.from_json(data={PayloadKey.ACTION: "dance"}, context=context)
 
 
 @pytest.mark.parametrize(
@@ -346,7 +363,7 @@ def test_step_without_its_argument_names_the_missing_argument(
     A step that lacks the argument its kind needs names that argument.
     """
     with pytest.raises(MissingActionArgument) as raised:
-        PlannedAction.from_json({PayloadKey.ACTION: action}, context)
+        PlannedAction.from_json(data={PayloadKey.ACTION: action}, context=context)
     assert raised.value.argument == missing_argument
 
 
@@ -358,30 +375,10 @@ def test_placing_without_a_location_names_the_missing_location(
     """
     with pytest.raises(MissingActionArgument) as raised:
         PlannedAction.from_json(
-            {PayloadKey.ACTION: ActionType.PLACE, PayloadKey.OBJECT: "apple"}, context
+            data={PayloadKey.ACTION: ActionType.PLACE, PayloadKey.OBJECT: "apple"},
+            context=context,
         )
     assert raised.value.argument == PayloadKey.LOCATION
-
-
-def test_placing_in_a_room_needs_no_free_standing_spot(
-    context_with_robot: StatechartContext, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """
-    Placing in a room looks for a table there, even when the room has no free spot for
-    the robot to stand on, instead of reporting the named room as missing.
-    """
-    monkeypatch.setattr(
-        generated_commands, "find_free_space_in_room", lambda room_type, world: None
-    )
-    with pytest.raises(NoFreeTableInRoom):
-        PlannedAction.from_json(
-            {
-                PayloadKey.ACTION: ActionType.PLACE,
-                PayloadKey.OBJECT: "apple",
-                PayloadKey.LOCATION: "living room",
-            },
-            context_with_robot,
-        )
 
 
 def test_finding_without_object_or_person_raises(context: StatechartContext) -> None:
@@ -389,7 +386,9 @@ def test_finding_without_object_or_person_raises(context: StatechartContext) -> 
     A finding step that names neither an object nor a person is rejected.
     """
     with pytest.raises(NothingToFind):
-        PlannedAction.from_json({PayloadKey.ACTION: ActionType.FIND}, context)
+        PlannedAction.from_json(
+            data={PayloadKey.ACTION: ActionType.FIND}, context=context
+        )
 
 
 def test_picking_up_something_without_grasps_raises(
@@ -400,7 +399,8 @@ def test_picking_up_something_without_grasps_raises(
     """
     with pytest.raises(ObjectNotGraspable):
         PlannedAction.from_json(
-            {PayloadKey.ACTION: ActionType.PICK_UP, PayloadKey.OBJECT: "sofa"}, context
+            data={PayloadKey.ACTION: ActionType.PICK_UP, PayloadKey.OBJECT: "sofa"},
+            context=context,
         )
 
 
@@ -410,8 +410,11 @@ def test_location_missing_from_the_world_raises(context: StatechartContext) -> N
     """
     with pytest.raises(LocationNotInWorld) as raised:
         PlannedAction.from_json(
-            {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "bedroom"},
-            context,
+            data={
+                PayloadKey.ACTION: ActionType.NAVIGATE,
+                PayloadKey.LOCATION: "bedroom",
+            },
+            context=context,
         )
     assert raised.value.location_type is Bedroom
 
@@ -423,8 +426,11 @@ def test_standing_next_to_a_location_without_a_body_raises(
     The robot cannot stand next to a location that has no body.
     """
     location = SemanticAnnotation(name=PrefixedName("somewhere"))
+    mapper = ActionMapper(
+        context=StatechartContext(world=kitchen_environment_with_rooms)
+    )
     with pytest.raises(LocationWithoutBody):
-        FreeSpaceFinder(world=kitchen_environment_with_rooms).standing_pose(location)
+        mapper.create_navigation(location=location)
 
 
 # %% Finding the person a step names
@@ -444,11 +450,11 @@ def test_person_is_found_whatever_the_description_says(
             world_root_T_self=HomogeneousTransformationMatrix.from_xyz_rpy(x=1, y=1),
         )
     action = PlannedAction.from_json(
-        {
+        data={
             PayloadKey.ACTION: ActionType.FIND,
             PayloadKey.PERSON: "person pointing to the right",
         },
-        context,
+        context=context,
     )
     assert isinstance(action.action, FindPersonAction)
     assert action.action.person is person
@@ -462,7 +468,8 @@ def test_finding_a_person_in_a_world_without_people_raises(
     """
     with pytest.raises(NoPersonFound):
         PlannedAction.from_json(
-            {PayloadKey.ACTION: ActionType.FIND, PayloadKey.PERSON: "person"}, context
+            data={PayloadKey.ACTION: ActionType.FIND, PayloadKey.PERSON: "person"},
+            context=context,
         )
 
 
@@ -519,9 +526,9 @@ def test_person_is_found_in_the_room_the_plan_drove_to(
     """
     talking = {PayloadKey.ACTION: ActionType.SAY, PayloadKey.TEXT: "Hello"}
     command = GeneratedCommand.from_json(
-        {PayloadKey.PLANS: [[living_room_step, talking, find_person_step]]},
-        "ask the person in the living room",
-        context,
+        data={PayloadKey.PLANS: [[living_room_step, talking, find_person_step]]},
+        instruction="ask the person in the living room",
+        context=context,
     )
     assert command.plans[0].actions[-1].person is people_in_both_rooms[LivingRoom]
 
@@ -537,9 +544,9 @@ def test_person_is_found_in_the_room_the_finding_names(
     """
     find_in_kitchen = {**find_person_step, PayloadKey.LOCATION: "kitchen"}
     command = GeneratedCommand.from_json(
-        {PayloadKey.PLANS: [[living_room_step, find_in_kitchen]]},
-        "find the person in the kitchen",
-        context,
+        data={PayloadKey.PLANS: [[living_room_step, find_in_kitchen]]},
+        instruction="find the person in the kitchen",
+        context=context,
     )
     assert command.plans[0].actions[-1].person is people_in_both_rooms[Kitchen]
 
@@ -555,9 +562,9 @@ def test_room_a_plan_drove_to_is_forgotten_once_it_goes_elsewhere(
     """
     to_table = {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "table"}
     command = GeneratedCommand.from_json(
-        {PayloadKey.PLANS: [[living_room_step, to_table, find_person_step]]},
-        "find the person",
-        context,
+        data={PayloadKey.PLANS: [[living_room_step, to_table, find_person_step]]},
+        instruction="find the person",
+        context=context,
     )
     assert command.plans[0].actions[-1].person is people_in_both_rooms[Kitchen]
 
@@ -572,9 +579,9 @@ def test_room_a_plan_drove_to_does_not_affect_the_next_plan(
     Each plan of a command searches for people independently of the others.
     """
     command = GeneratedCommand.from_json(
-        {PayloadKey.PLANS: [[living_room_step], [find_person_step]]},
-        "go to the living room and find the person",
-        context,
+        data={PayloadKey.PLANS: [[living_room_step], [find_person_step]]},
+        instruction="go to the living room and find the person",
+        context=context,
     )
     assert command.plans[1].actions[0].person is people_in_both_rooms[Kitchen]
 
@@ -595,9 +602,9 @@ def test_no_person_in_the_room_the_plan_drove_to_raises(
         )
     with pytest.raises(NoPersonFound):
         GeneratedCommand.from_json(
-            {PayloadKey.PLANS: [[living_room_step, find_person_step]]},
-            "ask the person in the living room",
-            context,
+            data={PayloadKey.PLANS: [[living_room_step, find_person_step]]},
+            instruction="ask the person in the living room",
+            context=context,
         )
 
 
@@ -614,8 +621,10 @@ def test_object_to_place_is_found_outside_the_target_room(
         kitchen_environment_with_rooms.get_semantic_annotations_by_type(LivingRoom)
     )
     apple = kitchen_environment_with_rooms.get_semantic_annotation_by_name("apple")
-    found = WorldReferenceResolver(kitchen_environment_with_rooms).resolve_object(
-        "apple", ActionType.PLACE, living_room_annotation
+    found = WorldReferenceResolver(world=kitchen_environment_with_rooms).resolve_object(
+        object_name="apple",
+        action_type=ActionType.PLACE,
+        location=living_room_annotation,
     )
     assert found is apple
 
@@ -630,8 +639,8 @@ def test_object_to_pick_up_is_found_in_the_named_room(
         kitchen_environment_with_rooms.get_semantic_annotations_by_type(Kitchen)
     )
     apple = kitchen_environment_with_rooms.get_semantic_annotation_by_name("apple")
-    found = WorldReferenceResolver(kitchen_environment_with_rooms).resolve_object(
-        "apple", ActionType.PICK_UP, kitchen_annotation
+    found = WorldReferenceResolver(world=kitchen_environment_with_rooms).resolve_object(
+        object_name="apple", action_type=ActionType.PICK_UP, location=kitchen_annotation
     )
     assert found is apple
 
@@ -646,8 +655,10 @@ def test_object_to_pick_up_missing_from_the_named_room_raises(
         kitchen_environment_with_rooms.get_semantic_annotations_by_type(LivingRoom)
     )
     with pytest.raises(ObjectNotInRoom):
-        WorldReferenceResolver(kitchen_environment_with_rooms).resolve_object(
-            "apple", ActionType.PICK_UP, living_room_annotation
+        WorldReferenceResolver(world=kitchen_environment_with_rooms).resolve_object(
+            object_name="apple",
+            action_type=ActionType.PICK_UP,
+            location=living_room_annotation,
         )
 
 
@@ -664,10 +675,369 @@ def test_object_to_pick_up_is_the_one_in_the_named_room_not_the_one_of_its_name(
     banana_in_kitchen = kitchen_environment_with_rooms.get_semantic_annotation_by_name(
         "banana1"
     )
-    found = WorldReferenceResolver(kitchen_environment_with_rooms).resolve_object(
-        "banana", ActionType.PICK_UP, kitchen_annotation
+    found = WorldReferenceResolver(world=kitchen_environment_with_rooms).resolve_object(
+        object_name="banana",
+        action_type=ActionType.PICK_UP,
+        location=kitchen_annotation,
     )
     assert found is banana_in_kitchen
+
+
+# %% Searching a room for the object a step names
+
+
+def test_search_result_is_spoken_after_the_search(
+    context: StatechartContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The reported surface is read from the search when the report runs.
+    """
+    plan = GeneratedPlan.from_json(
+        data=[
+            {PayloadKey.ACTION: ActionType.FIND, PayloadKey.OBJECT: "apple"},
+            {PayloadKey.ACTION: ActionType.SAY, PayloadKey.TEXT: SpokenText.RESULT},
+        ],
+        context=context,
+    )
+    search, report = plan.actions
+    surface = context.world.get_semantic_annotation_by_name("sofa")
+    assert report.action.search is search.action
+    [publisher] = report.action.create_steps()
+    publisher._publisher = Mock()
+    monkeypatch.setattr(
+        SearchRoomAction, "found_surface", property(lambda self: surface)
+    )
+    publisher.on_start()
+    assert publisher._publisher.publish.call_args.args[0].data == (
+        f"I found the apple on {surface.name}."
+    )
+
+
+def test_picking_up_searches_for_the_object_first(
+    context_with_robot: StatechartContext,
+) -> None:
+    """
+    Picking an object up searches its room before approaching it.
+    """
+    plan = GeneratedPlan.from_json(
+        data=[{PayloadKey.ACTION: ActionType.PICK_UP, PayloadKey.OBJECT: "apple"}],
+        context=context_with_robot,
+    )
+    search, pickup = plan.actions
+    apple = context_with_robot.world.get_semantic_annotation_by_name("apple")
+    assert isinstance(search.action, SearchRoomAction)
+    assert search.action.object_type is type(apple)
+    assert search.action.room is find_the_room_of_an_object(apple)
+    assert pickup.object_annotation is apple
+
+
+def test_finding_an_object_searches_the_named_room_for_its_kind(
+    context: StatechartContext,
+) -> None:
+    """
+    Finding an object in a named room searches that room for objects of its kind.
+    """
+    [kitchen_annotation] = context.world.get_semantic_annotations_by_type(Kitchen)
+    apple = context.world.get_semantic_annotation_by_name("apple")
+    finding = PlannedAction.from_json(
+        data={
+            PayloadKey.ACTION: ActionType.FIND,
+            PayloadKey.OBJECT: "apple",
+            PayloadKey.LOCATION: "kitchen",
+        },
+        context=context,
+    )
+    assert isinstance(finding.action, SearchRoomAction)
+    assert finding.action.object_type is type(apple)
+    assert finding.action.room is kitchen_annotation
+
+
+def test_finding_an_object_searches_the_room_the_plan_went_to(
+    context: StatechartContext,
+) -> None:
+    """
+    Finding an object without naming a room searches the room the plan last went to,
+    wherever the world holds the object.
+    """
+    [living_room_annotation] = context.world.get_semantic_annotations_by_type(
+        LivingRoom
+    )
+    plan = GeneratedPlan.from_json(
+        data=[
+            {
+                PayloadKey.ACTION: ActionType.NAVIGATE,
+                PayloadKey.LOCATION: "living room",
+            },
+            {PayloadKey.ACTION: ActionType.FIND, PayloadKey.OBJECT: "apple"},
+        ],
+        context=context,
+    )
+    assert plan.actions[1].action.room is living_room_annotation
+
+
+def test_finding_an_object_without_a_room_searches_the_room_it_stands_in(
+    payload: dict[str, Any], context: StatechartContext
+) -> None:
+    """
+    Finding an object without a room to go by searches the room the world holds it in.
+    """
+    [kitchen_annotation] = context.world.get_semantic_annotations_by_type(Kitchen)
+    command = GeneratedCommand.from_json(
+        data=payload, instruction="find the apple", context=context
+    )
+    finding = command.plans[1].actions[1]
+    assert finding.action.room is kitchen_annotation
+
+
+def test_finding_an_object_outside_every_room_without_a_room_raises(
+    context: StatechartContext,
+) -> None:
+    """
+    An object that stands in no room cannot be searched for without naming a room.
+    """
+    with context.world.modify_world():
+        Milk.create_with_new_body_in_world(
+            name="lost_milk",
+            world=context.world,
+            world_root_T_self=HomogeneousTransformationMatrix.from_xyz_rpy(
+                x=-10.0, y=-10.0
+            ),
+        )
+    with pytest.raises(NoRoomToSearch):
+        PlannedAction.from_json(
+            data={PayloadKey.ACTION: ActionType.FIND, PayloadKey.OBJECT: "milk"},
+            context=context,
+        )
+
+
+def test_mapped_object_search_keeps_the_obstacle_clearance_of_the_mapper(
+    context: StatechartContext,
+) -> None:
+    """
+    Searching a room for an object keeps the obstacle clearance the plan's mapper keeps.
+    """
+    [kitchen_annotation] = context.world.get_semantic_annotations_by_type(Kitchen)
+    apple = context.world.get_semantic_annotation_by_name("apple")
+    mapper = ActionMapper(context=context, obstacle_clearance=0.4)
+    search = mapper.create_finding(
+        object_type=type(apple), person=None, room=kitchen_annotation
+    )
+    assert search.obstacle_clearance == mapper.obstacle_clearance
+
+
+def test_finding_an_object_its_world_names_otherwise_searches_for_its_kind(
+    context: StatechartContext,
+) -> None:
+    """
+    Finding an object searches for its kind, also where the world names no object as
+    the step does, as on the real robot.
+    """
+    [kitchen_annotation] = context.world.get_semantic_annotations_by_type(Kitchen)
+    banana = context.world.get_semantic_annotation_by_name("banana1")
+    plan = GeneratedPlan.from_json(
+        data=[
+            {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "kitchen"},
+            {PayloadKey.ACTION: ActionType.FIND, PayloadKey.OBJECT: "banana"},
+        ],
+        context=context,
+    )
+    search = plan.actions[-1].action
+    assert isinstance(search, SearchRoomAction)
+    assert search.object_type is type(banana)
+    assert search.room is kitchen_annotation
+
+
+# %% Finding what no class is named like
+
+
+def test_finding_what_no_class_is_named_like_looks_at_the_place_the_plan_went_to(
+    context: StatechartContext,
+) -> None:
+    """
+    A step that finds something no class is named like, such as ``what``, looks at the
+    furniture the plan went to instead.
+    """
+    plan = GeneratedPlan.from_json(
+        data=[
+            {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "table"},
+            {PayloadKey.ACTION: ActionType.FIND, PayloadKey.OBJECT: "what"},
+        ],
+        context=context,
+    )
+    drive, looking = plan.actions
+    assert isinstance(looking.action, FaceAtAction)
+    assert looking.action.look_target.reference_frame is drive.location.root
+    assert looking.location is drive.location
+
+
+def test_finding_what_no_class_is_named_like_without_furniture_to_look_at_is_left_out(
+    context: StatechartContext,
+) -> None:
+    """
+    Without furniture the plan went to, such a step leaves no action and the plan goes
+    on.
+    """
+    plan = GeneratedPlan.from_json(
+        data=[
+            {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "kitchen"},
+            {PayloadKey.ACTION: ActionType.FIND, PayloadKey.OBJECT: "what"},
+            {PayloadKey.ACTION: ActionType.SAY, PayloadKey.TEXT: "done"},
+        ],
+        context=context,
+    )
+    assert [action.text for action in plan.actions] == [None, "done"]
+
+
+# %% Steps that name the instruction giver
+
+
+@pytest.fixture
+def giver_context(context: StatechartContext) -> StatechartContext:
+    """
+    The context of :func:`context` with the person in the kitchen who gave the
+    instruction.
+    """
+    with context.world.modify_world():
+        giver = Human.create_with_new_body_in_world(
+            name="giver",
+            world=context.world,
+            world_root_T_self=HomogeneousTransformationMatrix.from_xyz_rpy(x=1, y=1),
+        )
+    return StatechartContext.with_extensions(
+        world=context.world, extensions=[InstructionGiver(person=giver)]
+    )
+
+
+def test_steps_naming_me_return_to_the_instruction_giver_once(
+    giver_context: StatechartContext,
+) -> None:
+    """
+    Consecutive steps that go to, look for or give to ``me`` become one return to the
+    instruction giver; handing over is left out.
+    """
+    me = PersonReference.INSTRUCTION_GIVER
+    plan = GeneratedPlan.from_json(
+        data=[
+            {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "kitchen"},
+            {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: me},
+            {PayloadKey.ACTION: ActionType.FIND, PayloadKey.PERSON: me},
+            {
+                PayloadKey.ACTION: ActionType.GIVE,
+                PayloadKey.OBJECT: "apple",
+                PayloadKey.PERSON: me,
+            },
+        ],
+        context=giver_context,
+    )
+    giver = giver_context.require_extension(extension_type=InstructionGiver).person
+    drive, returning = plan.actions
+    assert isinstance(returning.action, FindPersonAction)
+    assert returning.person is giver
+    assert returning.location is find_the_room_of_an_object(giver)
+
+
+def test_returning_to_the_instruction_giver_does_not_ask_the_perception(
+    giver_context: StatechartContext,
+) -> None:
+    """
+    The robot returns to the instruction giver without asking the perception to detect
+    them, even where it detects the people it looks for.
+    """
+    context = StatechartContext.with_extensions(
+        world=giver_context.world,
+        extensions=[
+            giver_context.require_extension(extension_type=InstructionGiver),
+            PersonDetection(query=RoboKudoQuery(object_type=DetectedObjectType.HUMAN)),
+        ],
+    )
+    plan = GeneratedPlan.from_json(
+        data=[
+            {
+                PayloadKey.ACTION: ActionType.NAVIGATE,
+                PayloadKey.LOCATION: PersonReference.INSTRUCTION_GIVER,
+            }
+        ],
+        context=context,
+    )
+    [returning] = plan.actions
+    assert returning.action.detection is None
+
+
+def test_saying_something_to_me_first_returns_to_the_instruction_giver(
+    giver_context: StatechartContext,
+) -> None:
+    """
+    A step that says something to ``me`` returns to the instruction giver, then says it.
+    """
+    plan = GeneratedPlan.from_json(
+        data=[
+            {
+                PayloadKey.ACTION: ActionType.SAY,
+                PayloadKey.TEXT: "hello",
+                PayloadKey.PERSON: PersonReference.INSTRUCTION_GIVER,
+            }
+        ],
+        context=giver_context,
+    )
+    giver = giver_context.require_extension(extension_type=InstructionGiver).person
+    returning, saying = plan.actions
+    assert returning.person is giver
+    assert saying.action.speaking_text == "hello"
+
+
+def test_instruction_saying_me_returns_to_the_giver_before_reporting(
+    giver_context: StatechartContext,
+) -> None:
+    """
+    If only the instruction says ``me``, the robot returns to the instruction giver at
+    the end, before it reports what it found out.
+    """
+    command = GeneratedCommand.from_json(
+        data={
+            PayloadKey.PLANS: [
+                [
+                    {
+                        PayloadKey.ACTION: ActionType.NAVIGATE,
+                        PayloadKey.LOCATION: "kitchen",
+                    },
+                    {
+                        PayloadKey.ACTION: ActionType.SAY,
+                        PayloadKey.TEXT: SpokenText.RESULT,
+                    },
+                ]
+            ]
+        },
+        instruction="tell me what is in the kitchen",
+        context=giver_context,
+    )
+    giver = giver_context.require_extension(extension_type=InstructionGiver).person
+    drive, returning, report = command.plans[0].actions
+    assert returning.person is giver
+    assert report.text == SpokenText.RESULT
+
+
+def test_instruction_without_me_does_not_return_to_the_giver(
+    giver_context: StatechartContext,
+) -> None:
+    """
+    An instruction that does not say ``me`` leaves the robot where its plans end.
+    """
+    command = GeneratedCommand.from_json(
+        data={
+            PayloadKey.PLANS: [
+                [
+                    {
+                        PayloadKey.ACTION: ActionType.NAVIGATE,
+                        PayloadKey.LOCATION: "kitchen",
+                    }
+                ]
+            ]
+        },
+        instruction="go to the kitchen",
+        context=giver_context,
+    )
+    [drive] = command.plans[0].actions
+    assert isinstance(drive.action, NavigateToPlaceAction)
 
 
 # %% The room a step is performed in
@@ -701,269 +1071,23 @@ def test_step_naming_nothing_is_performed_wherever_the_robot_is() -> None:
     assert saying("hello").room_type is None
 
 
-# %% Manipulating at a standing pose
+# %% Approaching and manipulating
 
 
-def test_approaching_a_manipulation_keeps_its_standing_pose(
-    apartment_world_pr2_copy_with_context: tuple[
-        World, AbstractRobot, list[ContextExtension]
-    ],
-) -> None:
-    """
-    Approaching a manipulation leaves the standing pose it was given unchanged.
-    """
-    world, robot, extensions = apartment_world_pr2_copy_with_context
-    statechart = Statechart(
-        context=StatechartContext.with_extensions(world=world, extensions=extensions)
-    )
-    standing_pose = Pose2D.from_xy_yaw(x=1.0, y=0.5, reference_frame=world.root)
-    standing_pose_before = standing_pose.to_np().copy()
-    manipulation = ManipulationAtStandingPoseAction(
-        standing_pose=standing_pose,
-        manipulated_location=Pose.from_xyz_rpy(
-            x=2.0, y=0.5, reference_frame=world.root
-        ),
-        manipulation=TalkingAction(speaking_text="placing"),
-        arm=robot.all_arms[0],
-        manipulated_object=world.get_semantic_annotations_by_type(Milk)[0],
-        obstacle_clearance=0.0,
-    )
-    statechart.add_node(node=manipulation)
-    manipulation.create_steps()
-    assert numpy.allclose(standing_pose.to_np(), standing_pose_before)
-
-
-def test_approach_stands_one_base_radius_back_from_the_standing_pose(
-    apartment_world_pr2_copy_with_context: tuple[
-        World, AbstractRobot, list[ContextExtension]
-    ],
-) -> None:
-    """
-    The robot first drives to one base radius further from the manipulated location
-    than the standing pose, then performs the manipulation.
-    """
-    world, robot, extensions = apartment_world_pr2_copy_with_context
-    statechart = Statechart(
-        context=StatechartContext.with_extensions(world=world, extensions=extensions)
-    )
-    standing_pose = Pose2D.from_xy_yaw(x=1.0, y=0.5, reference_frame=world.root)
-    performed = TalkingAction(speaking_text="placing")
-    manipulation = ManipulationAtStandingPoseAction(
-        standing_pose=standing_pose,
-        manipulated_location=Pose.from_xyz_rpy(
-            x=2.0, y=0.5, reference_frame=world.root
-        ),
-        manipulation=performed,
-        arm=robot.all_arms[0],
-        manipulated_object=world.get_semantic_annotations_by_type(Milk)[0],
-        obstacle_clearance=0.0,
-    )
-    statechart.add_node(node=manipulation)
-    drive, _, manipulating, *_ = manipulation.create_steps()
-    approach = drive._kwargs_["planar_goal_pose"]
-    assert drive._type_ is PathPlanningNavigateAction
-    assert float(approach.x) == pytest.approx(
-        float(standing_pose.x) - robot.mobile_base.base_radius
-    )
-    assert float(approach.y) == pytest.approx(float(standing_pose.y))
-    assert manipulating is performed
-
-
-def test_approach_keeps_the_obstacle_clearance_on_the_way(
-    apartment_world_pr2_copy_with_context: tuple[
-        World, AbstractRobot, list[ContextExtension]
-    ],
-) -> None:
-    """
-    The drive to the approach pose keeps the manipulation's obstacle clearance from
-    the furniture.
-    """
-    world, robot, extensions = apartment_world_pr2_copy_with_context
-    statechart = Statechart(
-        context=StatechartContext.with_extensions(world=world, extensions=extensions)
-    )
-    manipulation = ManipulationAtStandingPoseAction(
-        standing_pose=Pose2D.from_xy_yaw(x=1.0, y=0.5, reference_frame=world.root),
-        manipulated_location=Pose.from_xyz_rpy(
-            x=2.0, y=0.5, reference_frame=world.root
-        ),
-        manipulation=TalkingAction(speaking_text="placing"),
-        arm=robot.all_arms[0],
-        manipulated_object=world.get_semantic_annotations_by_type(Milk)[0],
-        obstacle_clearance=0.2,
-    )
-    statechart.add_node(node=manipulation)
-    drive, *_ = manipulation.create_steps()
-    assert drive._kwargs_["obstacle_clearance"] == manipulation.obstacle_clearance
-
-
-@pytest.fixture
-def steps_of_sideways_manipulation(
-    apartment_world_pr2_copy_with_context: tuple[
-        World, AbstractRobot, list[ContextExtension]
-    ],
-) -> list[StatechartNode | Match]:
-    """
-    The steps of a manipulation at a standing pose facing sideways to the manipulated
-    location.
-    """
-    world, robot, extensions = apartment_world_pr2_copy_with_context
-    statechart = Statechart(
-        context=StatechartContext.with_extensions(world=world, extensions=extensions)
-    )
-    manipulation = ManipulationAtStandingPoseAction(
-        standing_pose=Pose2D.from_xy_yaw(
-            x=1.0, y=0.5, yaw=numpy.pi / 2, reference_frame=world.root
-        ),
-        manipulated_location=Pose.from_xyz_rpy(
-            x=2.0, y=0.5, reference_frame=world.root
-        ),
-        manipulation=TalkingAction(speaking_text="placing"),
-        arm=robot.all_arms[0],
-        manipulated_object=world.get_semantic_annotations_by_type(Milk)[0],
-        obstacle_clearance=0.0,
-    )
-    statechart.add_node(node=manipulation)
-    return manipulation.create_steps()
-
-
-@pytest.fixture
-def back_out_after_manipulation(
-    steps_of_sideways_manipulation: list[StatechartNode | Match],
-) -> NavigateAction:
-    """
-    The step right after a manipulation at a standing pose facing sideways to the
-    manipulated location.
-    """
-    *_, back_out, _, _ = steps_of_sideways_manipulation
-    return back_out
-
-
-def test_before_manipulating_the_robot_raises_its_torso(
-    steps_of_sideways_manipulation: list[StatechartNode | Match],
-) -> None:
-    """
-    Once it has approached, the robot raises its torso before it manipulates, so the
-    arm starts out above the surface and does not sweep into its edge.
-    """
-    _, raising, manipulating, *_ = steps_of_sideways_manipulation
-    assert type(raising) is MoveTorsoAction
-    assert raising.torso_state is TorsoState.HIGH
-    assert type(manipulating) is TalkingAction
-
-
-def test_after_backing_out_the_robot_parks_its_arms_and_lowers_its_torso(
-    steps_of_sideways_manipulation: list[StatechartNode | Match],
-    apartment_world_pr2_copy_with_context: tuple[
-        World, AbstractRobot, list[ContextExtension]
-    ],
-) -> None:
-    """
-    Once it has backed out, the robot parks all its arms and then lowers its torso, so
-    it drives on folded up.
-    """
-    _, robot, _ = apartment_world_pr2_copy_with_context
-    *_, back_out, parking, lowering = steps_of_sideways_manipulation
-    assert type(back_out) is NavigateAction
-    assert type(parking) is ParkArmsAction
-    assert parking.arms == robot.all_arms
-    assert type(lowering) is MoveTorsoAction
-    assert lowering.torso_state is TorsoState.LOW
-
-
-def test_after_the_manipulation_the_robot_backs_out_straight_from_where_it_stands(
-    back_out_after_manipulation: NavigateAction,
-    apartment_world_pr2_copy_with_context: tuple[
-        World, AbstractRobot, list[ContextExtension]
-    ],
-) -> None:
-    """
-    After the manipulation the robot drives the back-out distance straight back from
-    wherever the manipulation left it, so it leaves the surface behind.
-    """
-    _, robot, _ = apartment_world_pr2_copy_with_context
-    drive = back_out_after_manipulation
-    forward_axis = robot.mobile_base.forward_axis
-    back_out_distance = ManipulationAtStandingPoseAction.back_out_distance
-    assert type(drive) is NavigateAction
-    assert drive.planar_goal_pose.reference_frame is robot.root
-    assert numpy.allclose(
-        [float(drive.planar_goal_pose.x), float(drive.planar_goal_pose.y)],
-        [
-            -back_out_distance * float(forward_axis.x),
-            -back_out_distance * float(forward_axis.y),
-        ],
-    )
-
-
-def test_backing_out_does_not_turn_the_base(
-    back_out_after_manipulation: NavigateAction,
-    apartment_world_pr2_copy_with_context: tuple[
-        World, AbstractRobot, list[ContextExtension]
-    ],
-) -> None:
-    """
-    The robot backs out without turning, so its arm, still over the surface, does not
-    sweep across what it just manipulated.
-    """
-    _, robot, _ = apartment_world_pr2_copy_with_context
-    drive = back_out_after_manipulation
-    goal = robot.mobile_base.pose_facing(heading=drive.planar_goal_pose)
-    assert numpy.allclose(goal.rotation_matrix.to_np()[:3, :3], numpy.eye(3))
-
-
-def test_standing_at_the_manipulated_location_approaches_the_standing_pose(
-    apartment_world_pr2_copy_with_context: tuple[
-        World, AbstractRobot, list[ContextExtension]
-    ],
-) -> None:
-    """
-    A standing pose right at the manipulated location leaves no direction to step back
-    in, so the robot approaches the standing pose itself.
-    """
-    world, robot, extensions = apartment_world_pr2_copy_with_context
-    statechart = Statechart(
-        context=StatechartContext.with_extensions(world=world, extensions=extensions)
-    )
-    standing_pose = Pose2D.from_xy_yaw(x=1.0, y=0.5, reference_frame=world.root)
-    manipulation = ManipulationAtStandingPoseAction(
-        standing_pose=standing_pose,
-        manipulated_location=Pose.from_xyz_rpy(
-            x=1.0, y=0.5, z=0.8, reference_frame=world.root
-        ),
-        manipulation=TalkingAction(speaking_text="placing"),
-        arm=robot.all_arms[0],
-        manipulated_object=world.get_semantic_annotations_by_type(Milk)[0],
-        obstacle_clearance=0.0,
-    )
-    statechart.add_node(node=manipulation)
-    drive, *_ = manipulation.create_steps()
-    assert numpy.allclose(
-        drive._kwargs_["planar_goal_pose"].to_np(), standing_pose.to_np()
-    )
-
-
-# %% Picking up and placing at a reachable standing pose
-
-
-def test_picking_up_stands_over_a_floor_and_reaches_for_the_object(
+def test_picking_up_grasps_the_object_where_it_stands_by_then(
     pr2_context: StatechartContext,
 ) -> None:
     """
-    Picking up stands where the robot reaches the object from a floor, and picks the
-    object up there.
+    Picking up approaches the object and leaves where to stand and how to grasp open
+    until the robot picks it up, so it takes the object where it stands by then, such
+    as where a search found it.
     """
     [milk] = pr2_context.world.get_semantic_annotations_by_type(Milk)
-    pick_up = ManipulationPlanner(context=pr2_context, obstacle_clearance=0.0).pick_up(
-        milk
-    )
-    floors = pr2_context.world.get_semantic_annotations_by_type(Floor)
-    assert any(
-        OverFloorPlan(pose=pick_up.standing_pose, floor=floor.root)()
-        for floor in floors
-    )
+    pick_up = ActionMapper(context=pr2_context).create_pick_up(named_object=milk)
+    Statechart(context=pr2_context).add_node(node=pick_up)
+    _, _, manipulation, *_ = pick_up.create_steps()
     assert pick_up.manipulated_location.reference_frame is milk.root
-    assert isinstance(pick_up.manipulation, MoveAndPickUpAction)
+    assert manipulation._type_ is MoveAndPickUpTouchingAction
 
 
 def test_mapped_pick_up_keeps_the_obstacle_clearance_of_the_mapper(
@@ -974,26 +1098,48 @@ def test_mapped_pick_up_keeps_the_obstacle_clearance_of_the_mapper(
     plan's mapper keeps.
     """
     [milk] = pr2_context.world.get_semantic_annotations_by_type(Milk)
-    mapper = ActionMapper(context=pr2_context)
-    pick_up = mapper.create_pick_up(milk)
+    mapper = ActionMapper(context=pr2_context, obstacle_clearance=0.4)
+    pick_up = mapper.create_pick_up(named_object=milk)
     assert pick_up.obstacle_clearance == mapper.obstacle_clearance
 
 
-def test_picking_up_with_a_gripper_too_narrow_for_every_grasp_raises(
+def test_approach_drives_around_the_furniture_before_manipulating(
     pr2_context: StatechartContext,
-    apartment_world_pr2_copy_with_context: tuple[
-        World, AbstractRobot, list[ContextExtension]
-    ],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    An object none of whose grasps fits the opened gripper cannot be picked up.
+    Before manipulating, the robot lowers its torso and drives around the furniture,
+    keeping the approach's obstacle clearance, to where it sees its target.
     """
-    world, robot, extensions = apartment_world_pr2_copy_with_context
-    monkeypatch.setattr(robot.all_arms[0].end_effector, "separation_when_open", 0.0)
     [milk] = pr2_context.world.get_semantic_annotations_by_type(Milk)
-    with pytest.raises(NoGraspFitsGripper):
-        ManipulationPlanner(context=pr2_context, obstacle_clearance=0.0).pick_up(milk)
+    pick_up = ActionMapper(context=pr2_context, obstacle_clearance=0.2).create_pick_up(
+        named_object=milk
+    )
+    Statechart(context=pr2_context).add_node(node=pick_up)
+    getting_ready, drive, manipulation, *_ = pick_up.create_steps()
+    assert isinstance(getting_ready, GetReadyToDriveAction)
+    assert drive._type_ is PathPlanningNavigateAction
+    assert drive._kwargs_["obstacle_clearance"] == pick_up.obstacle_clearance
+    assert manipulation._type_ is MoveAndPickUpTouchingAction
+
+
+def test_manipulating_backs_out_and_parks_the_arms_before_driving_on(
+    pr2_context: StatechartContext,
+) -> None:
+    """
+    After manipulating, the robot backs straight out by the approach's back-out
+    distance, from wherever the manipulation left it, and parks its arms, so the next
+    drive starts on the free floor without sweeping the arm into the furniture.
+    """
+    [milk] = pr2_context.world.get_semantic_annotations_by_type(Milk)
+    pick_up = ActionMapper(context=pr2_context).create_pick_up(named_object=milk)
+    Statechart(context=pr2_context).add_node(node=pick_up)
+    *_, back_out, parking = pick_up.create_steps()
+    assert isinstance(back_out, NavigateAction)
+    assert back_out.planar_goal_pose.reference_frame is pick_up.robot.root
+    assert numpy.hypot(
+        float(back_out.planar_goal_pose.x), float(back_out.planar_goal_pose.y)
+    ) == pytest.approx(pick_up.back_out_distance)
+    assert isinstance(parking, ParkArmsAction)
 
 
 def test_placing_keeps_the_yaw_of_the_held_object(
@@ -1004,10 +1150,12 @@ def test_placing_keeps_the_yaw_of_the_held_object(
     target from where the robot stands.
     """
     [milk] = pr2_context.world.get_semantic_annotations_by_type(Milk)
-    placing = ManipulationPlanner(context=pr2_context, obstacle_clearance=0.0).place(
-        milk, milk.root.global_pose
+    placing = ActionMapper(context=pr2_context).place_at(
+        held_object=milk, target_location=milk.root.global_pose
     )
-    assert type(placing.manipulation.place) is YawKeepingPlaceAction
+    Statechart(context=pr2_context).add_node(node=placing)
+    _, _, manipulation, *_ = placing.create_steps()
+    assert manipulation._kwargs_["place"]._type_ is YawKeepingPlaceAction
 
 
 def test_placing_puts_the_held_object_down_at_the_target(
@@ -1018,84 +1166,26 @@ def test_placing_puts_the_held_object_down_at_the_target(
     """
     [milk] = pr2_context.world.get_semantic_annotations_by_type(Milk)
     target_location = milk.root.global_pose
-    placing = ManipulationPlanner(context=pr2_context, obstacle_clearance=0.0).place(
-        milk, target_location
+    placing = ActionMapper(context=pr2_context).place_at(
+        held_object=milk, target_location=target_location
     )
+    Statechart(context=pr2_context).add_node(node=placing)
+    _, _, manipulation, *_ = placing.create_steps()
     assert placing.manipulated_location is target_location
-    assert isinstance(placing.manipulation, MoveAndPlaceAction)
-
-
-def test_standing_pose_is_the_candidate_over_a_floor_closest_to_the_target(
-    context: StatechartContext,
-) -> None:
-    """
-    Of the standing poses offered over a floor, the one closest to the target is
-    chosen, so the arm reaches straight for the target.
-    """
-    root = context.world.root
-    target = Pose.from_xyz_rpy(x=2.0, y=1.0, reference_frame=root)
-    over_no_floor = Pose2D.from_xy_yaw(x=-20.0, y=-20.0, reference_frame=root)
-    far = Pose2D.from_xy_yaw(x=2.8, y=1.0, reference_frame=root)
-    near = Pose2D.from_xy_yaw(x=2.5, y=1.0, reference_frame=root)
-    candidates = FixedStandingCandidates(
-        target_pose=target, candidates=[over_no_floor, far, near]
-    )
-    assert (
-        ManipulationPlanner(
-            context=context, obstacle_clearance=0.0
-        ).standing_pose_on_floor(candidates)
-        is near
-    )
-
-
-def test_standing_pose_without_a_candidate_over_a_floor_raises(
-    context: StatechartContext,
-) -> None:
-    """
-    A target the robot reaches only from poses over no floor cannot be reached.
-    """
-    root = context.world.root
-    over_no_floor = Pose2D.from_xy_yaw(x=-20.0, y=-20.0, reference_frame=root)
-    candidates = FixedStandingCandidates(
-        target_pose=over_no_floor.pose, candidates=[over_no_floor]
-    )
-    with pytest.raises(NoStandingPoseOnFloor):
-        ManipulationPlanner(
-            context=context, obstacle_clearance=0.0
-        ).standing_pose_on_floor(candidates)
+    assert manipulation._type_ is MoveAndPlaceAction
+    assert manipulation._kwargs_["place"]._kwargs_["goal_pose"] is target_location
 
 
 # %% Keeping collision avoidance on while manipulating
 
 
-def pick_up_milk(planner: ManipulationPlanner) -> ManipulationAtStandingPoseAction:
-    """
-    :param planner: The planner of the manipulation.
-    :return: Picking up the milk in the planner's world.
-    """
-    [milk] = planner.context.world.get_semantic_annotations_by_type(Milk)
-    return planner.pick_up(milk)
-
-
-def place_milk(planner: ManipulationPlanner) -> ManipulationAtStandingPoseAction:
-    """
-    :param planner: The planner of the manipulation.
-    :return: Putting the milk down where it stands in the planner's world.
-    """
-    [milk] = planner.context.world.get_semantic_annotations_by_type(Milk)
-    return planner.place(milk, milk.root.global_pose)
-
-
-@pytest.mark.parametrize("plan_manipulation", [pick_up_milk, place_milk])
-def test_manipulating_frees_only_grippers_and_the_arm_at_its_object(
+def test_each_tried_pick_up_frees_only_grippers_and_the_arm_at_its_object(
     pr2_context: StatechartContext,
-    plan_manipulation: Callable[
-        [ManipulationPlanner], ManipulationAtStandingPoseAction
-    ],
 ) -> None:
     """
-    Throughout a manipulation, the robot keeps clear of itself and of the furniture;
-    only a gripper may touch something, and the manipulating arm its object.
+    A pick-up's candidates are tried in a copy of the world that keeps none of the
+    rules put in force after it was taken, so each candidate itself lets its arm touch
+    the object and otherwise keeps the robot clear of itself and of the furniture.
     """
     collision_manager = pr2_context.world.collision_manager
     collision_manager.update_collision_matrix()
@@ -1103,22 +1193,34 @@ def test_manipulating_frees_only_grippers_and_the_arm_at_its_object(
         frozenset(check.bodies())
         for check in collision_manager.collision_matrix.collision_checks
     }
-    manipulation = plan_manipulation(
-        ManipulationPlanner(context=pr2_context, obstacle_clearance=0.0)
+    [milk] = pr2_context.world.get_semantic_annotations_by_type(Milk)
+    pick_up = ActionMapper(context=pr2_context).create_pick_up(named_object=milk)
+    Statechart(context=pr2_context).add_node(node=pick_up)
+    _, _, manipulation, *_ = pick_up.create_steps()
+    milk_pose = milk.root.global_pose
+    candidate = manipulation._type_(
+        navigate=NavigateAction(planar_goal_pose=Pose2D.from_pose(milk_pose)),
+        face_and_look_at=FaceAndLookAtAction(
+            face_at=FaceAtAction(look_target=milk_pose),
+            look_at=LookAtAction(look_target=milk_pose),
+        ),
+        pick_up=PickUpAction(
+            grasp_candidate=milk.grasp_candidates()[0], arm=pick_up.arm
+        ),
     )
-    Statechart(context=pr2_context).add_node(node=manipulation)
+    Statechart(context=pr2_context).add_node(node=candidate)
 
     collision_manager.extend_temporary_rule(
         [
             rule
-            for action in (manipulation, *manipulation.descendants)
+            for action in (candidate, *candidate.descendants)
             if isinstance(action, Action)
             for rule in action.create_temporary_collision_rules()
         ]
     )
     collision_manager.update_collision_matrix()
 
-    checks_while_manipulating = {
+    checks_while_picking_up = {
         frozenset(check.bodies())
         for check in collision_manager.collision_matrix.collision_checks
     }
@@ -1128,12 +1230,11 @@ def test_manipulating_frees_only_grippers_and_the_arm_at_its_object(
         for end_effector in robot.all_end_effectors
         for body in end_effector.bodies_with_collision
     }
-    [milk] = pr2_context.world.get_semantic_annotations_by_type(Milk)
     checks_of_arm_and_object = {
         frozenset((arm_body, milk.root))
-        for arm_body in manipulation.arm.bodies_with_collision
+        for arm_body in pick_up.arm.bodies_with_collision
     }
-    freed_checks = checks_before - checks_while_manipulating
+    freed_checks = checks_before - checks_while_picking_up
     freed_without_gripper = {
         freed_check
         for freed_check in freed_checks
@@ -1171,7 +1272,9 @@ def test_free_pose_on_a_table_lies_on_the_side_facing_the_robot(
     """
     world = context.world
     apple = world.get_semantic_annotation_by_name("apple")
-    [table, *_] = find_objects_in_room(Table, Kitchen, world)
+    [table, *_] = find_objects_in_room(
+        object_type=Table, room_type=Kitchen, world=world
+    )
     table_position = table.root.global_pose.position
     free_x_coordinates = []
     for offset in (5.0, -5.0):
@@ -1197,7 +1300,9 @@ def test_free_pose_on_a_table_keeps_the_object_clear_of_the_edge(
     """
     world = context.world
     apple = world.get_semantic_annotation_by_name("apple")
-    [table, *_] = find_objects_in_room(Table, Kitchen, world)
+    [table, *_] = find_objects_in_room(
+        object_type=Table, room_type=Kitchen, world=world
+    )
     table_position = table.root.global_pose.position
     robot_position = Point3(
         x=float(table_position.x) + 5.0,
@@ -1234,7 +1339,9 @@ def test_free_pose_on_a_table_lies_near_the_middle_of_the_edge_facing_the_robot(
     """
     world = context.world
     apple = world.get_semantic_annotation_by_name("apple")
-    [table, *_] = find_objects_in_room(Table, Kitchen, world)
+    [table, *_] = find_objects_in_room(
+        object_type=Table, room_type=Kitchen, world=world
+    )
     table_box = table.root.collision.as_bounding_box_collection_in_frame(
         world.root
     ).bounding_box()
@@ -1294,7 +1401,9 @@ def test_leading_step_without_room_joins_the_first_room(
     plan = GeneratedPlan(
         actions=[saying("announce"), saying("go", kitchen), saying("take")]
     )
-    [step] = plan.to_command("bring it", fallback_room_types).steps
+    [step] = plan.to_command(
+        instruction="bring it", fallback_room_types=fallback_room_types
+    ).steps
     assert step.rooms == {Kitchen}
     assert step.actions == [action.action for action in plan.actions]
 
@@ -1313,7 +1422,9 @@ def test_change_of_room_starts_a_new_step(
             saying("put"),
         ]
     )
-    steps = plan.to_command("bring it", fallback_room_types).steps
+    steps = plan.to_command(
+        instruction="bring it", fallback_room_types=fallback_room_types
+    ).steps
     assert [step.rooms for step in steps] == [{Kitchen}, {LivingRoom}]
     assert [step.actions for step in steps] == [
         [plan.actions[0].action, plan.actions[1].action],
@@ -1328,7 +1439,9 @@ def test_plan_naming_no_room_may_run_in_any_room(
     A plan that names no room may be performed in any room.
     """
     plan = GeneratedPlan(actions=[saying("hello")])
-    [step] = plan.to_command("greet", fallback_room_types).steps
+    [step] = plan.to_command(
+        instruction="greet", fallback_room_types=fallback_room_types
+    ).steps
     assert step.rooms == fallback_room_types
 
 
@@ -1346,7 +1459,8 @@ def test_plans_turned_into_commands_share_a_visit_to_the_same_room(
     )
     question = GeneratedPlan(actions=[saying("ask", kitchen)])
     commands = [
-        plan.to_command("tasks", fallback_room_types) for plan in (transport, question)
+        plan.to_command(instruction="tasks", fallback_room_types=fallback_room_types)
+        for plan in (transport, question)
     ]
     room_visits = RoomVisitPlanner().transform_plan_by_rooms(commands)
     assert [room_visit.room for room_visit in room_visits] == [Kitchen, LivingRoom]
@@ -1385,13 +1499,14 @@ def test_finding_a_person_drives_in_front_of_them_and_faces_them(
     statechart = Statechart(context=visitor_context)
     finding = FindPersonAction(person=person, obstacle_clearance=0.0)
     statechart.add_node(node=finding)
-    drive, facing = finding.create_steps()
+    getting_ready, drive, facing = finding.create_steps()
     expected_target = visitor_context.world.transform(
         Pose.from_xyz_rpy(
             x=finding.viewing_distance, yaw=numpy.pi, reference_frame=person.root
         ),
         visitor_context.world.root,
     )
+    assert isinstance(getting_ready, GetReadyToDriveAction)
     assert drive._type_ is PathPlanningNavigateAction
     assert numpy.allclose(
         drive._kwargs_["planar_goal_pose"].to_np(),
@@ -1410,7 +1525,7 @@ def test_finding_a_person_keeps_the_obstacle_clearance_on_the_way(
     statechart = Statechart(context=visitor_context)
     finding = FindPersonAction(person=person, obstacle_clearance=0.2)
     statechart.add_node(node=finding)
-    drive, *_ = finding.create_steps()
+    _, drive, *_ = finding.create_steps()
     assert drive._kwargs_["obstacle_clearance"] == finding.obstacle_clearance
 
 
@@ -1422,7 +1537,7 @@ def test_mapped_finding_keeps_the_obstacle_clearance_of_the_mapper(
     """
     person = visitor_context.world.get_semantic_annotation_by_name("visitor")
     mapper = ActionMapper(context=visitor_context)
-    finding = mapper.create_finding(None, person)
+    finding = mapper.create_finding(object_type=None, person=person, room=None)
     assert finding.obstacle_clearance == mapper.obstacle_clearance
 
 
