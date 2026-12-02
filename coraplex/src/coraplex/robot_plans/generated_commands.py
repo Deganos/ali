@@ -745,7 +745,7 @@ class ActionMapper:
     The context of the plan the actions run in.
     """
 
-    obstacle_clearance: float = 0.1
+    obstacle_clearance: float = 0.25
     """
     How much further than its radius the base keeps away from the furniture while it
     drives between the steps of the plan, in meters.

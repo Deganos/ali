@@ -257,3 +257,20 @@ class SpeechMessageType(StrEnum):
     """
     A sentence and its language, provided by the ROS workspace of the HSR.
     """
+
+    HSR_VOICE_REQUEST = "/talk_request"
+    """
+    The speech engine of the real HSR says every :attr:`SpeechMessageType.HSR_VOICE`
+    sent on it out loud.
+    """
+
+
+class SpeechMessageType(StrEnum):
+    """
+    The ROS message types of robot speech engines that are not part of ROS itself.
+    """
+
+    HSR_VOICE = "tmc_voice_msgs/msg/Voice"
+    """
+    A sentence and the language the HSR says it in.
+    """
