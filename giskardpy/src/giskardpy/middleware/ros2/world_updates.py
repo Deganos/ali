@@ -197,9 +197,11 @@ class ClientWorldUpdates:
 class CatchingUpWithGiskard:
     """
     The world of a client catching up with the change Giskard reported to have published
-    while executing a goal when the client began to wait, which holds everything published
-    before it however far Giskard has published since. The client counts as cut off if
-    that change does not reach its world within :attr:`ClientWorldUpdates.timeout`.
+    while executing a goal when the client began to wait, which holds everything
+    published before it however far Giskard has published since.
+
+    The client counts as cut off if that change does not reach its world within
+    :attr:`ClientWorldUpdates.timeout`.
     """
 
     world_updates: ClientWorldUpdates

@@ -622,8 +622,8 @@ def test_a_request_joining_while_the_client_catches_up_waits_for_the_latest_chan
     exchange: ClientAndRunningStatechart,
 ) -> None:
     """
-    A change published before the later node asked may be one its choice reads, a body
-    a node before it attached, say.
+    A change published before the later node asked may be one its choice reads, a body a
+    node before it attached, say.
     """
     exchange.running_side_publications.publish_one_update()
     exchange.let_the_client_answer()
