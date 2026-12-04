@@ -13,7 +13,7 @@ from enum import StrEnum
 
 from typing_extensions import Any, Self
 
-from coraplex.exceptions import (
+from coraplex.robot_plans.exceptions import (
     LocationNotInWorld,
     LocationWithoutBody,
     MissingActionArgument,

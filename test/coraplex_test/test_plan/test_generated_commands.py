@@ -16,7 +16,7 @@ from typing_extensions import Any, Callable, Iterator
 from krrood.patterns.path_enumeration import PathEnumeration
 
 from coraplex.robot_plans import generated_commands
-from coraplex.exceptions import (
+from coraplex.robot_plans.exceptions import (
     LocationNotInWorld,
     LocationWithoutBody,
     MissingActionArgument,

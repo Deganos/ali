@@ -65,9 +65,6 @@ from semantic_digital_twin.adapters.multi_sim import (
 )
 from semantic_digital_twin.adapters.package_resolver import SearchPathFileResolver
 from semantic_digital_twin.adapters.urdf import URDFParser
-from semantic_digital_twin.collision_checking.collision_rules import (
-    AllowCollisionBetweenGroups,
-)
 from semantic_digital_twin.collision_checking.gripped_object_rules import (
     AllowCollisionWithGrippedObjects,
 )
@@ -81,7 +78,6 @@ from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Bowl,
     Cereal,
     Cup,
-    Floor,
     Human,
     Milk,
     Room,
@@ -484,36 +480,23 @@ class GeneratedCommandDemonstration(RobotDemonstration):
     def build_simulated_world(self) -> World:
         """
         Differs from :meth:`RobotDemonstration.build_simulated_world` in
-        :meth:`allow_touching_floors_and_gripped_objects`.
+        :meth:`allow_touching_gripped_objects`.
         """
         world = super().build_simulated_world()
         [robot] = world.get_semantic_annotations_by_type(self.used_robot)
-        self.allow_touching_floors_and_gripped_objects(robot=robot, world=world)
+        self.allow_touching_gripped_objects(robot=robot, world=world)
         return world
 
     @staticmethod
-    def allow_touching_floors_and_gripped_objects(
-        *, robot: AbstractRobot, world: World
-    ) -> None:
+    def allow_touching_gripped_objects(*, robot: AbstractRobot, world: World) -> None:
         """
-        Let collision avoidance allow the robot to touch the floors it stands on and
-        whichever objects it grips, which only friction holds in the gripper.
+        Let collision avoidance allow the robot to touch whichever objects it grips,
+        which only friction holds in the gripper.
 
         :param robot: The robot.
-        :param world: The world holding the robot and the floors.
+        :param world: The world holding the robot.
         """
-        floor_bodies = [
-            body
-            for floor in world.get_semantic_annotations_by_type(Floor)
-            for body in floor.bodies
-        ]
         with world.modify_world():
-            world.collision_manager.add_ignore_collision_rule(
-                AllowCollisionBetweenGroups(
-                    body_group_a=robot.bodies_with_collision,
-                    body_group_b=floor_bodies,
-                )
-            )
             world.collision_manager.add_ignore_collision_rule(
                 AllowCollisionWithGrippedObjects(robot=robot)
             )

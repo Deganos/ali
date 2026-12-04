@@ -13,9 +13,11 @@ import numpy as np
 from coraplex.exceptions import (
     NoFloorBelowRobot,
     NotOnASingleLevelException,
+)
+from coraplex.robot_plans.actions.core.exceptions import (
+    NavigationGoalOutsideFreeSpace,
     PathEndFarFromFreeSpace,
 )
-from coraplex.robot_plans.actions.core.exceptions import NavigationGoalOutsideFreeSpace
 from cramph.node import StatechartNode
 from coraplex.robot_plans.actions.base import (
     Action,

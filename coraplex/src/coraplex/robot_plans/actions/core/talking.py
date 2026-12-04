@@ -7,9 +7,9 @@ from __future__ import annotations
 # %% imports
 from dataclasses import dataclass
 
-from rosidl_runtime_py.utilities import get_message
+from std_msgs.msg import String
 
-from coraplex.datastructures.enums import SpeechMessageType, SpeechTopic
+from coraplex.datastructures.enums import SpeechTopic
 from coraplex.robot_plans.actions.base import SequentialAction
 from cramph.node import StatechartNode
 from giskardpy.motion_statechart.ros2_nodes.topics import PublishOnStart
@@ -20,8 +20,7 @@ from giskardpy.motion_statechart.ros2_nodes.topics import PublishOnStart
 @dataclass(eq=False, repr=False, kw_only=True)
 class TalkingAction(SequentialAction):
     """
-    The robot says a sentence out loud in English through the HSR's speech engine, which
-    needs the ROS workspace of the HSR.
+    The robot says a sentence out loud through its text-to-speech node.
 
     The action succeeds once the sentence is handed over, not once it has been spoken.
     """
@@ -32,12 +31,9 @@ class TalkingAction(SequentialAction):
     """
 
     def create_steps(self) -> list[StatechartNode]:
-        voice_type = get_message(SpeechMessageType.VOICE)
         return [
             PublishOnStart(
                 topic_name=SpeechTopic.TEXT_TO_SAY,
-                msg=voice_type(
-                    sentence=self.speaking_text, language=voice_type.ENGLISH
-                ),
+                msg=String(data=self.speaking_text),
             )
         ]
