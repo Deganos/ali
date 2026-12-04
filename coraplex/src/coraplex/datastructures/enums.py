@@ -247,17 +247,6 @@ class SpeechTopic(StrEnum):
     loud.
     """
 
-
-class SpeechMessageType(StrEnum):
-    """
-    The ROS message types the robot's speech goes through.
-    """
-
-    VOICE = "tmc_voice_msgs/msg/Voice"
-    """
-    A sentence and its language, provided by the ROS workspace of the HSR.
-    """
-
     HSR_VOICE_REQUEST = "/talk_request"
     """
     The speech engine of the real HSR says every :attr:`SpeechMessageType.HSR_VOICE`
@@ -267,7 +256,12 @@ class SpeechMessageType(StrEnum):
 
 class SpeechMessageType(StrEnum):
     """
-    The ROS message types of robot speech engines that are not part of ROS itself.
+    The ROS message types the robot's speech goes through.
+    """
+
+    VOICE = "tmc_voice_msgs/msg/Voice"
+    """
+    A sentence and its language, provided by the ROS workspace of the HSR.
     """
 
     HSR_VOICE = "tmc_voice_msgs/msg/Voice"
