@@ -38,7 +38,7 @@ from semantic_digital_twin.collision_checking.gripped_object_rules import (
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
 from semantic_digital_twin.reasoning.queries import (
     find_objects_in_room,
-    find_objects_room,
+    find_the_room_of_an_object,
 )
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.semantic_annotations.mixins import IsPerceivable
@@ -297,7 +297,9 @@ def test_another_person_stands_in_the_living_room(
     """
     The only person in the living room is the one added there.
     """
-    assert find_objects_in_room(Human, LivingRoom, demonstration_world) == [
+    assert find_objects_in_room(
+        object_type=Human, room_type=LivingRoom, world=demonstration_world
+    ) == [
         demonstration_world.get_semantic_annotation_by_name(
             gpsr_demo.SceneName.LIVING_ROOM_PERSON
         )
@@ -374,7 +376,7 @@ def test_every_room_holds_an_object(demonstration_world: World) -> None:
     The objects are spread over every room.
     """
     rooms_with_objects = {
-        type(find_objects_room(graspable))
+        type(find_the_room_of_an_object(graspable))
         for graspable in demonstration_world.get_semantic_annotations_by_type(
             IsPerceivable
         )

@@ -73,7 +73,7 @@ from semantic_digital_twin.collision_checking.gripped_object_rules import (
 )
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
 from semantic_digital_twin.predefined_maps.kitchen_environment import KitchenEnvironment
-from semantic_digital_twin.reasoning.queries import find_objects_room
+from semantic_digital_twin.reasoning.queries import find_the_room_of_an_object
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.robots.robot_parts import AbstractRobot
 from semantic_digital_twin.semantic_annotations.mixins import HasRootBody
@@ -135,7 +135,7 @@ class SceneName(StrEnum):
     """The table in the bedroom, which the cup stands on."""
 
     DINING_TABLE = "dining_table"
-    """The table in the office, which the cereal stands on."""
+    """The table in the bathroom, which the cereal stands on."""
 
     KITCHEN = "kitchen"
     """The kitchen, whose floor the person stands on."""
@@ -147,7 +147,7 @@ class SceneName(StrEnum):
     """The milk carton the robot can pick up."""
 
     CEREAL = "cereal"
-    """The cereal box in the office."""
+    """The cereal box in the bathroom."""
 
     BOWL = "bowl"
     """The bowl in the living room."""
@@ -779,7 +779,7 @@ class GeneratedCommandDemonstration(RobotDemonstration):
             action=FindPersonAction(
                 person=giver, obstacle_clearance=ActionMapper.obstacle_clearance
             ),
-            location=find_objects_room(giver),
+            location=find_the_room_of_an_object(giver),
             person=giver,
         )
 
