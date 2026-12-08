@@ -252,7 +252,14 @@ class PlacedObject:
     offset_y: float = 0.0
     """
     How far from the middle of the surface the object stands along the y-axis of the
-    world, in m.
+    world, in m; ignored if :attr:`stands_at_front_edge`.
+    """
+
+    stands_at_front_edge: bool = False
+    """
+    Whether the object stands as close to the edge of its surface facing the origin of
+    the world as it can without overhanging, see
+    :meth:`GeneratedCommandDemonstration.slide_to_front_edge`.
     """
 
 
@@ -388,7 +395,7 @@ class GeneratedCommandDemonstration(RobotDemonstration):
                 mesh_file=SceneFile.CUP,
                 surface_name=SceneName.COOKING_TABLE,
                 offset_x=-0.5,
-                offset_y=-0.2,
+                stands_at_front_edge=True,
             ),
             PlacedObject(
                 object_name=SceneName.CEREAL,
@@ -749,21 +756,16 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         :return: A new milk carton standing on the counter top as close to its front edge as it
             can without overhanging, free to be picked up.
         """
-        milk = self.place_object(
+        return self.place_object(
             placed_object=PlacedObject(
                 object_name=SceneName.MILK,
                 annotation_type=Milk,
                 mesh_file=SceneFile.MILK,
                 surface_name=SceneName.COUNTER_TOP,
+                stands_at_front_edge=True,
             ),
             world=world,
         )
-        self.slide_to_front_edge(
-            body=milk.root,
-            surface=world.get_body_by_name(SceneName.COUNTER_TOP),
-            world=world,
-        )
-        return milk
 
     def place_object(self, *, placed_object: PlacedObject, world: World) -> HasRootBody:
         """
@@ -782,14 +784,15 @@ class GeneratedCommandDemonstration(RobotDemonstration):
             ),
         ).spawn(world)
         ContactParameters.create_for_grasped_object().apply_to([annotation.root])
+        surface = world.get_body_by_name(placed_object.surface_name)
         world_root_T_object = self.centred_standing_pose(
-            body=annotation.root,
-            surface=world.get_body_by_name(placed_object.surface_name),
-            world=world,
+            body=annotation.root, surface=surface, world=world
         )
         world_root_T_object.x += placed_object.offset_x
         world_root_T_object.y += placed_object.offset_y
         annotation.root.parent_connection.origin = world_root_T_object
+        if placed_object.stands_at_front_edge:
+            self.slide_to_front_edge(body=annotation.root, surface=surface, world=world)
         return annotation
 
     def place_person(self, *, world: World) -> Human:

@@ -547,3 +547,26 @@ def test_closest_object_in_a_room():
         desk,
         coffee_table,
     ]
+
+
+def test_closest_object_in_a_room_orders_several_types_together():
+    """
+    Annotations of several types are ordered by their distance alone, whatever their
+    type.
+    """
+    world = KitchenEnvironment().create_world()
+    desk = world.get_semantic_annotation_by_name("desk")
+    expected_names = [
+        "desk",
+        "sideboard",
+        "counter_top",
+        "coffee_table",
+        "cooking_table",
+        "dining_table",
+    ]
+
+    ordered = closest_object_in_a_room(desk.root, (Table, CounterTop)).tolist()
+
+    assert ordered == [
+        world.get_semantic_annotation_by_name(name) for name in expected_names
+    ]

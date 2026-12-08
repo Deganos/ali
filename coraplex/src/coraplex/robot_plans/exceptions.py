@@ -211,9 +211,9 @@ class ObjectNotInRoom(DataclassException):
 
 
 @dataclass
-class NoFreeTableInRoom(DataclassException):
+class NoFreeTopInRoom(DataclassException):
     """
-    Raised when no table in a room has space to put an object down on.
+    Raised when no table or counter top in a room has space to put an object down on.
     """
 
     room_type: type[Room]
@@ -228,14 +228,14 @@ class NoFreeTableInRoom(DataclassException):
 
     def error_message(self) -> str:
         return (
-            f"No table in the {self.room_type.__name__} has space for "
+            f"No table or counter top in the {self.room_type.__name__} has space for "
             f"'{self.placed_object.name}'."
         )
 
     def suggest_correction(self) -> str:
         return (
-            "Name a placing location with a surface, or clear or add a table in the "
-            "room."
+            "Name a placing location with a surface, or clear or add a table or "
+            "counter top in the room."
         )
 
 

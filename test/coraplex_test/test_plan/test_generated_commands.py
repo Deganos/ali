@@ -20,7 +20,7 @@ from coraplex.robot_plans.exceptions import (
     LocationNotInWorld,
     LocationWithoutBody,
     MissingActionArgument,
-    NoFreeTableInRoom,
+    NoFreeTopInRoom,
     NoGraspFitsGripper,
     NoStandingPoseOnFloor,
     NoPersonFound,
@@ -75,9 +75,11 @@ from coraplex.robot_plans.transformation_by_room import RoomVisitPlanner
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
 from semantic_digital_twin.reasoning.predicates import OverFloorPlan
 from semantic_digital_twin.reasoning.queries import find_objects_in_room, find_room
+from semantic_digital_twin.predefined_maps.kitchen_environment import KitchenEnvironment
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.robots.robot_parts import AbstractRobot
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
+    Apple,
     Bedroom,
     Floor,
     Human,
@@ -88,6 +90,8 @@ from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Table,
 )
 from semantic_digital_twin.world import World
+from semantic_digital_twin.world_description.connections import FixedConnection
+from semantic_digital_twin.world_description.geometry import Scale
 from semantic_digital_twin.world_description.shape_collection import (
     BoundingBoxCollection,
 )
@@ -396,13 +400,13 @@ def test_placing_in_a_room_needs_no_free_standing_spot(
     context_with_robot: StatechartContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    Placing in a room looks for a table there, even when the room has no free spot for
-    the robot to stand on, instead of reporting the named room as missing.
+    Placing in a room looks for a table or counter top there, even when the room has no
+    free spot for the robot to stand on, instead of reporting the named room as missing.
     """
     monkeypatch.setattr(
         generated_commands, "find_free_space_in_room", lambda room_type, world: None
     )
-    with pytest.raises(NoFreeTableInRoom):
+    with pytest.raises(NoFreeTopInRoom):
         PlannedAction.from_json(
             {
                 PayloadKey.ACTION: ActionType.PLACE,
@@ -1175,6 +1179,84 @@ def test_manipulating_frees_only_grippers_and_the_arm_at_its_object(
 # %% Finding a free place to put an object down
 
 
+def add_robot_stand_in(
+    *, world: World, name: str, world_root_T_robot: HomogeneousTransformationMatrix
+) -> Body:
+    """
+    :param world: The world to add the stand-in to.
+    :param name: The name of the stand-in's body.
+    :param world_root_T_robot: Where the robot stands.
+    :return: A new body without geometry, as the root of a robot standing at
+        ``world_root_T_robot``.
+    """
+    stand_in = Body(name=PrefixedName(name))
+    with world.modify_world():
+        world.add_kinematic_structure_entity(stand_in)
+        world.add_connection(
+            FixedConnection(
+                parent=world.root,
+                child=stand_in,
+                parent_T_connection_expression=world_root_T_robot,
+            )
+        )
+    return stand_in
+
+
+@pytest.fixture
+def kitchen_environment_with_an_apple() -> World:
+    """
+    The kitchen environment, whose living room holds a desk and a coffee table and whose
+    kitchen holds two counter tops, with an apple to put down lying far outside its rooms.
+    """
+    world = KitchenEnvironment().create_world()
+    with world.modify_world():
+        Apple.create_with_new_body_in_world(
+            world=world,
+            name="apple",
+            world_root_T_self=HomogeneousTransformationMatrix.from_xyz_rpy(
+                x=-20.0, y=-20.0
+            ),
+            scale=Scale(0.1, 0.1, 0.1),
+        )
+    return world
+
+
+@pytest.mark.parametrize(
+    "room_type, surface_name",
+    [
+        (LivingRoom, "desk"),
+        (LivingRoom, "coffee_table"),
+        (Kitchen, "sideboard"),
+        (Kitchen, "counter_top"),
+    ],
+)
+def test_free_pose_in_a_room_lies_on_the_surface_nearest_to_the_robot(
+    kitchen_environment_with_an_apple: World, room_type: type[Room], surface_name: str
+) -> None:
+    """
+    Of the tables and counter tops in a room, an object is put down on the one nearest
+    to the robot.
+    """
+    world = kitchen_environment_with_an_apple
+    surface = world.get_semantic_annotation_by_name(surface_name)
+    surface_position = surface.root.global_pose.position
+    robot_root = add_robot_stand_in(
+        world=world,
+        name="robot",
+        world_root_T_robot=HomogeneousTransformationMatrix.from_xyz_rpy(
+            x=float(surface_position.x), y=float(surface_position.y) - 1.0
+        ),
+    )
+
+    free_pose = FreeSpaceFinder(world=world).pose_on_free_top_in_room(
+        room_type=room_type,
+        placed_object=world.get_semantic_annotation_by_name("apple"),
+        robot_root=robot_root,
+    )
+
+    assert free_pose.reference_frame == surface.supporting_surface
+
+
 def test_free_pose_on_a_table_in_the_room_lies_in_the_room(
     context: StatechartContext,
 ) -> None:
@@ -1183,10 +1265,10 @@ def test_free_pose_on_a_table_in_the_room_lies_in_the_room(
     """
     [kitchen_annotation] = context.world.get_semantic_annotations_by_type(Kitchen)
     apple = context.world.get_semantic_annotation_by_name("apple")
-    free_pose = FreeSpaceFinder(world=context.world).pose_on_table_in_room(
+    free_pose = FreeSpaceFinder(world=context.world).pose_on_free_top_in_room(
         room_type=Kitchen,
         placed_object=apple,
-        robot_position=Point3(reference_frame=context.world.root),
+        robot_root=context.world.root,
     )
     assert OverFloorPlan(pose=free_pose, floor=kitchen_annotation.floor.root)()
 
@@ -1206,13 +1288,15 @@ def test_free_pose_on_a_table_lies_on_the_side_facing_the_robot(
     table_position = table.root.global_pose.position
     free_x_coordinates = []
     for offset in (5.0, -5.0):
-        robot_position = Point3(
-            x=float(table_position.x) + offset,
-            y=float(table_position.y),
-            reference_frame=world.root,
+        robot_root = add_robot_stand_in(
+            world=world,
+            name=f"robot_at_offset_{offset}",
+            world_root_T_robot=HomogeneousTransformationMatrix.from_xyz_rpy(
+                x=float(table_position.x) + offset, y=float(table_position.y)
+            ),
         )
-        free_pose = FreeSpaceFinder(world=world).pose_on_table_in_room(
-            room_type=Kitchen, placed_object=apple, robot_position=robot_position
+        free_pose = FreeSpaceFinder(world=world).pose_on_free_top_in_room(
+            room_type=Kitchen, placed_object=apple, robot_root=robot_root
         )
         free_x_coordinates.append(float(world.transform(free_pose, world.root).x))
     robot_side_x, opposite_side_x = free_x_coordinates
@@ -1289,16 +1373,18 @@ def test_free_pose_on_a_table_lies_near_the_middle_of_the_edge_facing_the_robot(
     assert abs(float(surface_P_free.y) - middle_y) < surface_box.width / 4
 
 
-def test_room_without_a_table_has_no_free_pose(context: StatechartContext) -> None:
+def test_room_without_a_table_or_counter_top_has_no_free_pose(
+    context: StatechartContext,
+) -> None:
     """
-    A room without a table offers no place to put an object down.
+    A room without a table or counter top offers no place to put an object down.
     """
     apple = context.world.get_semantic_annotation_by_name("apple")
-    with pytest.raises(NoFreeTableInRoom):
-        FreeSpaceFinder(world=context.world).pose_on_table_in_room(
+    with pytest.raises(NoFreeTopInRoom):
+        FreeSpaceFinder(world=context.world).pose_on_free_top_in_room(
             room_type=LivingRoom,
             placed_object=apple,
-            robot_position=Point3(reference_frame=context.world.root),
+            robot_root=context.world.root,
         )
 
 

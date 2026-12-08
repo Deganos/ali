@@ -19,7 +19,7 @@ from coraplex.robot_plans.exceptions import (
     MissingActionArgument,
     NoFreeStandingPose,
     NoFreeSurface,
-    NoFreeTableInRoom,
+    NoFreeTopInRoom,
     NoGraspFitsGripper,
     NoPersonFound,
     NoStandingPoseOnFloor,
@@ -62,6 +62,7 @@ from krrood_spatial_math.spatial_types import (
 )
 from semantic_digital_twin.reasoning.predicates import OverFloorPlan
 from semantic_digital_twin.reasoning.queries import (
+    closest_object_in_a_room,
     find_free_space_in_room,
     find_free_space_next_to,
     find_objects_in_room,
@@ -73,6 +74,7 @@ from semantic_digital_twin.semantic_annotations.mixins import (
     HasSupportingSurface,
 )
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
+    CounterTop,
     Room,
     Floor,
     Human,
@@ -84,7 +86,10 @@ from semantic_digital_twin.world_description.geometry import VolumetricBoundingB
 from semantic_digital_twin.world_description.shape_collection import (
     BoundingBoxCollection,
 )
-from semantic_digital_twin.world_description.world_entity import SemanticAnnotation
+from semantic_digital_twin.world_description.world_entity import (
+    Body,
+    SemanticAnnotation,
+)
 
 
 # %% Payload vocabulary
@@ -276,60 +281,64 @@ class FreeSpaceFinder:
         location_type: type[SemanticAnnotation],
         location: SemanticAnnotation,
         placed_object: HasRootBody,
-        robot_position: Point3,
+        robot_root: Body,
     ) -> Pose:
         """
         :param location_type: The kind of place the step names.
         :param location: The place the step names.
         :param placed_object: The object to put down.
-        :param robot_position: Where the robot is, whose side of a surface the object is
-            put down on.
-        :return: Where to put the object down: on a table in a room, on the first free
-            surface of the named kind, or else on the spot next to the place.
-        :raises NoFreeTableInRoom: If no table in the named room has space.
+        :param robot_root: The root body of the robot, whose side of a surface the object
+            is put down on.
+        :return: Where to put the object down: on the table or counter top in a room
+            nearest to the robot that has space, on the first free surface of the named
+            kind, or else on the spot next to the place.
+        :raises NoFreeTopInRoom: If no table or counter top in the named room has space.
         :raises NoFreeSurface: If no surface of the named kind has space.
         """
         if isinstance(location, Room):
-            return self.pose_on_table_in_room(
+            return self.pose_on_free_top_in_room(
                 room_type=location_type,
                 placed_object=placed_object,
-                robot_position=robot_position,
+                robot_root=robot_root,
             )
         if not isinstance(location, HasSupportingSurface):
             return self.standing_pose(location)
         free_pose = self.pose_on_first_free_surface(
             surfaces=self.world.get_semantic_annotations_by_type(location_type),
             placed_object=placed_object,
-            robot_position=robot_position,
+            robot_position=robot_root.global_pose.position,
         )
         if free_pose is None:
             raise NoFreeSurface(surface_type=location_type, placed_object=placed_object)
         return free_pose
 
-    def pose_on_table_in_room(
+    def pose_on_free_top_in_room(
         self,
         *,
         room_type: type[Room],
         placed_object: HasRootBody,
-        robot_position: Point3,
+        robot_root: Body,
     ) -> Pose:
         """
         :param room_type: The kind of room to put the object down in.
         :param placed_object: The object to put down.
-        :param robot_position: Where the robot is, see :meth:`pose_on_first_free_surface`.
-        :return: A pose on the first table in the room where the object fits, as
-            :meth:`pose_on_first_free_surface` samples it.
-        :raises NoFreeTableInRoom: If no table in the room has space for the object.
+        :param robot_root: The root body of the robot, see
+            :meth:`pose_on_first_free_surface`.
+        :return: A pose on the table or counter top in the room nearest to
+            ``robot_root`` where the object fits, as :meth:`pose_on_first_free_surface`
+            samples it.
+        :raises NoFreeTopInRoom: If no table or counter top in the room has space for
+            the object.
         """
         free_pose = self.pose_on_first_free_surface(
-            surfaces=find_objects_in_room(
-                object_type=Table, room_type=room_type, world=self.world
-            ),
+            surfaces=closest_object_in_a_room(
+                robot_root, (Table, CounterTop), room_type=room_type
+            ).tolist(),
             placed_object=placed_object,
-            robot_position=robot_position,
+            robot_position=robot_root.global_pose.position,
         )
         if free_pose is None:
-            raise NoFreeTableInRoom(room_type=room_type, placed_object=placed_object)
+            raise NoFreeTopInRoom(room_type=room_type, placed_object=placed_object)
         return free_pose
 
     def pose_on_first_free_surface(
@@ -641,7 +650,7 @@ class ActionMapper:
             location_type=location_type,
             location=location,
             placed_object=held_object,
-            robot_position=robot.root.global_pose.position,
+            robot_root=robot.root,
         )
         return ManipulationPlanner(
             context=self.context, obstacle_clearance=self.obstacle_clearance
