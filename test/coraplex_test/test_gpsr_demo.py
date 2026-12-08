@@ -17,6 +17,7 @@ import pytest
 from typing_extensions import Iterator
 
 from coraplex.demonstrations import RobotDemonstration
+from coraplex.robot_plans.exceptions import NoPersonFound
 from coraplex.perception import CameraFrameCapture
 from coraplex.plans.context_extensions import RobotAccess
 from coraplex.plans.executors import RealRobotPlanExecutor
@@ -47,8 +48,8 @@ from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.robots.robot_parts import AbstractRobot
 from semantic_digital_twin.semantic_annotations.mixins import IsPerceivable
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
-    Floor,
     Human,
+    Kitchen,
     LivingRoom,
     Room,
 )
@@ -301,19 +302,16 @@ def test_every_name_in_the_scene_is_read_back_without_the_demonstration(
     assert [from_json(to_json(name)) for name in names] == names
 
 
-def test_another_person_stands_in_the_living_room(
-    gpsr_demo: ModuleType, demonstration_world: World
-) -> None:
+def test_nobody_stands_in_the_living_room(demonstration_world: World) -> None:
     """
-    The only person in the living room is the one added there.
+    The only person of the scene stands in the kitchen, none in the living room.
     """
-    assert find_objects_in_room(
-        object_type=Human, room_type=LivingRoom, world=demonstration_world
-    ) == [
-        demonstration_world.get_semantic_annotation_by_name(
-            gpsr_demo.SceneName.LIVING_ROOM_PERSON
+    assert (
+        find_objects_in_room(
+            object_type=Human, room_type=LivingRoom, world=demonstration_world
         )
-    ]
+        == []
+    )
 
 
 def test_a_person_in_no_named_room_is_the_one_in_the_kitchen(
@@ -330,12 +328,12 @@ def test_a_person_in_no_named_room_is_the_one_in_the_kitchen(
     )
 
 
-def test_asking_the_person_in_the_living_room_finds_them_there(
-    gpsr_demo: ModuleType, demonstration: RobotDemonstration, demonstration_world: World
+def test_asking_a_person_in_the_living_room_finds_nobody(
+    demonstration: RobotDemonstration, demonstration_world: World
 ) -> None:
     """
     A plan that drives to the living room and then finds a person, the way the plan
-    model writes it, finds the person in the living room.
+    model writes it, fails to find anyone there.
     """
     context = StatechartContext.with_extensions(
         world=demonstration_world,
@@ -345,40 +343,28 @@ def test_asking_the_person_in_the_living_room_finds_them_there(
         {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "living room"},
         {PayloadKey.ACTION: ActionType.FIND, PayloadKey.PERSON: "person"},
     ]
-    command = GeneratedCommand.from_json(
-        {PayloadKey.PLANS: [plan]}, "ask the person in the living room", context
-    )
-    assert command.plans[0].actions[
-        -1
-    ].person is demonstration_world.get_semantic_annotation_by_name(
-        gpsr_demo.SceneName.LIVING_ROOM_PERSON
-    )
+
+    with pytest.raises(NoPersonFound):
+        GeneratedCommand.from_json(
+            {PayloadKey.PLANS: [plan]}, "ask the person in the living room", context
+        )
 
 
-def test_the_person_in_the_living_room_touches_no_furniture(
-    gpsr_demo: ModuleType, demonstration_world: World
+def test_the_instruction_point_lies_in_front_of_the_person_in_the_kitchen(
+    gpsr_demo: ModuleType, demonstration: RobotDemonstration, demonstration_world: World
 ) -> None:
     """
-    Nothing but the floor reaches into the space the person in the living room takes up.
+    The robot returns to the person in the kitchen to receive and report on its
+    instructions.
     """
-    root = demonstration_world.root
-    human = demonstration_world.get_body_by_name(gpsr_demo.SceneName.LIVING_ROOM_HUMAN)
-    floors = {
-        floor.root
-        for floor in demonstration_world.get_semantic_annotations_by_type(Floor)
-    }
-    human_box = human.collision.as_bounding_box_collection_in_frame(root).bounding_box()
-    touched = [
-        body
-        for body in demonstration_world.bodies_with_collision
-        if body is not human
-        and body not in floors
-        and human_box.intersection_with(
-            body.collision.as_bounding_box_collection_in_frame(root).bounding_box()
-        )
-        is not None
-    ]
-    assert touched == []
+    giver = demonstration_world.get_semantic_annotation_by_name(
+        gpsr_demo.SceneName.PERSON
+    )
+
+    returning = demonstration.return_to_instruction_giver(world=demonstration_world)
+
+    assert returning.person is giver
+    assert isinstance(returning.location, Kitchen)
 
 
 def test_every_room_holds_an_object(demonstration_world: World) -> None:

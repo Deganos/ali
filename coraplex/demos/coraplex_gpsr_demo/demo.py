@@ -136,9 +136,6 @@ class SceneName(StrEnum):
     KITCHEN = "kitchen"
     """The kitchen, whose floor the person stands on."""
 
-    LIVING_ROOM = "living_room"
-    """The living room, whose floor another person stands on."""
-
     MILK = "milk"
     """The milk carton the robot can pick up."""
 
@@ -159,12 +156,6 @@ class SceneName(StrEnum):
 
     HUMAN = "human"
     """The body of the person in the kitchen."""
-
-    LIVING_ROOM_PERSON = "living_room_person"
-    """The person in the living room the robot can find."""
-
-    LIVING_ROOM_HUMAN = "living_room_human"
-    """The body of the person in the living room."""
 
 
 class PersonReference(StrEnum):
@@ -346,8 +337,7 @@ class GeneratedCommandDemonstration(RobotDemonstration):
     :attr:`json_plan`, in the kitchen of
     :class:`~semantic_digital_twin.predefined_maps.kitchen_environment.KitchenEnvironment`
     with rooms of their kind, a milk carton on its counter top, the
-    :attr:`placed_objects` on its furniture, and a person each at its kitchen window and
-    in its living room.
+    :attr:`placed_objects` on its furniture, and a person at its kitchen window.
     """
 
     used_robot: type[AbstractRobot] = HSRB
@@ -375,14 +365,6 @@ class GeneratedCommandDemonstration(RobotDemonstration):
 
     person_distance_to_window: float = 0.25
     """The gap between the person's back and the front edge of the window sill,
-    in m."""
-
-    living_room_person_x: float = 0.6
-    """Where the person in the living room stands along the x-axis of the world,
-    in m."""
-
-    living_room_person_y: float = 2.9
-    """Where the person in the living room stands along the y-axis of the world,
     in m."""
 
     placed_objects: list[PlacedObject] = field(
@@ -518,13 +500,11 @@ class GeneratedCommandDemonstration(RobotDemonstration):
 
     def populate_scene(self, world: World) -> None:
         """Puts the milk on the counter top, the :attr:`placed_objects` on their
-        furniture, a person in front of the kitchen window and then another one
-        in the living room."""
+        furniture and a person in front of the kitchen window."""
         self.place_milk(world=world)
         for placed_object in self.placed_objects:
             self.place_object(placed_object=placed_object, world=world)
         self.place_person(world=world)
-        self.place_living_room_person(world=world)
 
     def start_simulation(self, world: World) -> None:
         """Differs from :meth:`RobotDemonstration.start_simulation` in then
@@ -855,37 +835,6 @@ class GeneratedCommandDemonstration(RobotDemonstration):
             world=world,
         )
 
-    def place_living_room_person(self, *, world: World) -> Human:
-        """
-        :param world: The kitchen with its neighbouring rooms.
-        :return: A new human standing on the living room floor at
-            :attr:`living_room_person_x` and :attr:`living_room_person_y`, facing the
-            middle of the room.
-        """
-        human_world = self.create_human_world(body_name=SceneName.LIVING_ROOM_HUMAN)
-        living_room = world.get_semantic_annotation_by_name(SceneName.LIVING_ROOM)
-        world_root_T_centre = self.centred_standing_pose(
-            body=human_world.root, surface=living_room.floor.root, world=world
-        )
-        # A robot coming from the middle of the room, where it faces along the x-axis,
-        # would stall on the exact half turn towards a human facing along that axis.
-        world_root_T_human = HomogeneousTransformationMatrix.from_xyz_rpy(
-            x=self.living_room_person_x,
-            y=self.living_room_person_y,
-            z=float(world_root_T_centre.z),
-            yaw=numpy.arctan2(
-                float(world_root_T_centre.y) - self.living_room_person_y,
-                float(world_root_T_centre.x) - self.living_room_person_x,
-            ),
-            reference_frame=world.root,
-        )
-        return self.add_human(
-            human_world=human_world,
-            person_name=SceneName.LIVING_ROOM_PERSON,
-            world_root_T_human=world_root_T_human,
-            world=world,
-        )
-
     @staticmethod
     def create_human_world(*, body_name: SceneName) -> World:
         """
@@ -1080,7 +1029,6 @@ def main(
         plan_model=PlanModel(model_path=plan_model_path),
         written_instruction=instruction,
         listening_timeout=listening_timeout,
-        instruction_giver_name=SceneName.LIVING_ROOM_PERSON,
         executor_type=(
             RealRobotPlanExecutor
             if uses_real_robot
