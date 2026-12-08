@@ -24,10 +24,7 @@ from coraplex.perception import (
 )
 from coraplex.robot_plans import generated_commands
 from coraplex.robot_plans.actions import core
-from coraplex.robot_plans.generated_commands import (
-    FindPersonAction,
-    ManipulationAtStandingPoseAction,
-)
+from coraplex.robot_plans.actions.composite.searching import FindPersonAction
 from coraplex.robot_plans.actions.composite import (
     carrying,
     facing,
@@ -43,6 +40,7 @@ from coraplex.robot_plans.actions.composite.tool_based import (
     WipingAction,
 )
 from coraplex.robot_plans.actions.composite.transporting import (
+    ManipulationAtStandingPoseAction,
     MoveAndOpenAction,
     MoveAndPickUpAction,
     MoveAndPlaceAction,
@@ -58,6 +56,7 @@ from coraplex.robot_plans.actions.core.misc import (
 from coraplex.robot_plans.actions.core.navigation import (
     ElevatorNavigation,
     FaceAtAction,
+    GetReadyToDriveAction,
     LookAtAction,
     NavigateAction,
     PathPlanningNavigateAction,
@@ -385,6 +384,9 @@ def _navigation_and_perception_cases() -> list[ActionRoundTripCase]:
         ),
         ActionRoundTripCase(
             LookAtAction, lambda world: [LookAtAction(look_target=_pose(world))]
+        ),
+        ActionRoundTripCase(
+            GetReadyToDriveAction, lambda world: [GetReadyToDriveAction()]
         ),
         ActionRoundTripCase(
             FaceAtAction, lambda world: [FaceAtAction(look_target=_pose(world))]

@@ -419,6 +419,77 @@ def test_a_robot_does_not_keep_itself_from_the_place_it_stands_on(
 # %% finding objects in rooms
 
 
+def test_find_objects_in_each_room(kitchen_environment_with_rooms):
+    """
+    Tests the find_objects_in_room function by returning the list of objects in a given
+    room.
+    """
+    table1 = kitchen_environment_with_rooms.get_semantic_annotation_by_name(
+        "fruit_table"
+    )
+    table2 = kitchen_environment_with_rooms.get_semantic_annotation_by_name(
+        "vegetable_table"
+    )
+    table3 = kitchen_environment_with_rooms.get_semantic_annotation_by_name(
+        "empty_table"
+    )
+    table4 = kitchen_environment_with_rooms.get_semantic_annotation_by_name(
+        "empty_table2"
+    )
+    apple = kitchen_environment_with_rooms.get_semantic_annotation_by_name("apple")
+    sofa = kitchen_environment_with_rooms.get_semantic_annotation_by_name("sofa")
+
+    assert find_objects_in_room(
+        object_type=Table, room_type=Kitchen, world=kitchen_environment_with_rooms
+    ) == [table1, table2, table3, table4]
+    assert find_objects_in_room(
+        object_type=Apple, room_type=Kitchen, world=kitchen_environment_with_rooms
+    ) == [apple]
+
+    assert (
+        find_objects_in_room(
+            object_type=Table,
+            room_type=LivingRoom,
+            world=kitchen_environment_with_rooms,
+        )
+        == []
+    )
+    assert (
+        find_objects_in_room(
+            object_type=Apple,
+            room_type=LivingRoom,
+            world=kitchen_environment_with_rooms,
+        )
+        == []
+    )
+    assert find_objects_in_room(
+        object_type=Sofa, room_type=LivingRoom, world=kitchen_environment_with_rooms
+    ) == [sofa]
+
+
+def test_find_the_room_of_each_object(kitchen_environment_with_rooms):
+    """
+    Tests the find_the_room_of_an_object function by returning the room where an object
+    is located.
+    """
+    table1 = kitchen_environment_with_rooms.get_semantic_annotation_by_name(
+        "fruit_table"
+    )
+    orange = kitchen_environment_with_rooms.get_semantic_annotation_by_name("orange")
+    sofa = kitchen_environment_with_rooms.get_semantic_annotation_by_name("sofa")
+
+    kitchen = kitchen_environment_with_rooms.get_semantic_annotations_by_type(Kitchen)[
+        0
+    ]
+    living_room = kitchen_environment_with_rooms.get_semantic_annotations_by_type(
+        LivingRoom
+    )[0]
+
+    assert find_the_room_of_an_object(table1) == kitchen
+    assert find_the_room_of_an_object(orange) == kitchen
+    assert find_the_room_of_an_object(sofa) == living_room
+
+
 def test_find_objects_in_room():
     """
     Tests the `find_objects_in_room` function by verifying that it correctly identifies.

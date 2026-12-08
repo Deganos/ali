@@ -40,7 +40,6 @@ from semantic_digital_twin.adapters.ros.world_fetcher import (
     join_shared_world,
 )
 from semantic_digital_twin.robots.robot_parts import AbstractRobot
-from semantic_digital_twin.semantic_annotations.mixins import HasSupportingSurface
 from semantic_digital_twin.specifications.robots import RobotSpecification
 from semantic_digital_twin.specifications.worlds import WorldSpecification
 from semantic_digital_twin.world import World
@@ -389,7 +388,7 @@ class RobotDemonstration(ABC):
         """
         Fetch the world the controller serves and keep it synchronized with it, and
         merge the scene into it unless :meth:`is_scene_populated` finds it there
-        already, then :meth:`add_missing_supporting_surfaces`.
+        already.
 
         The scene's root is fixed at :attr:`map_T_scene` to the root of the fetched
         world, which is the map frame the robot localizes in.
@@ -409,23 +408,7 @@ class RobotDemonstration(ABC):
                     parent_T_connection_expression=self.map_T_scene,
                 ),
             )
-        self.add_missing_supporting_surfaces(world)
         return world
-
-    @staticmethod
-    def add_missing_supporting_surfaces(world: World) -> None:
-        """
-        Add the supporting surface of every annotation in ``world`` that has none yet,
-        in one modification, so no plan adds one while the controller moves the robot.
-
-        :param world: The world the controller serves.
-        """
-        with world.modify_world():
-            for annotation in world.get_semantic_annotations_by_type(
-                HasSupportingSurface
-            ):
-                if annotation.supporting_surface is None:
-                    annotation.calculate_supporting_surface()
 
     def acquire_world(self) -> World:
         """
