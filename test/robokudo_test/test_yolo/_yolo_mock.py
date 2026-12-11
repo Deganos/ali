@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import torch
+from krrood.patterns.called_positionally import called_positionally
 from typing_extensions import Any
 from ultralytics.engine.results import Results
 
@@ -115,6 +116,11 @@ class MockDetection:
     The body keypoints a pose model reports for the detection.
     """
 
+    track_id: int = 1
+    """
+    The number a tracker reports for the detection when the model follows it.
+    """
+
 
 @dataclass
 class MockDetectionModel:
@@ -147,10 +153,64 @@ class MockDetectionModel:
     The further ultralytics prediction settings of the last prediction, by keyword.
     """
 
+    received_tracker: str | None = None
+    """
+    The tracker configuration of the last image the model followed detections through,
+    or None while it only predicted.
+    """
+
+    received_persist: bool | None = None
+    """
+    Whether the tracker was to keep its tracks from earlier images, at the last image
+    the model followed detections through.
+    """
+
     def predict(
         self, image: np.ndarray, conf: float, **prediction_settings: Any
     ) -> list[Results]:
         """
+        :return: The predefined detections at least as confident as the threshold.
+        """
+        return self._report(
+            image=image,
+            conf=conf,
+            prediction_settings=prediction_settings,
+            tracked=False,
+        )
+
+    @called_positionally
+    def track(
+        self,
+        image: np.ndarray,
+        conf: float,
+        persist: bool,
+        tracker: str,
+        **prediction_settings: Any,
+    ) -> list[Results]:
+        """
+        :return: The predefined detections at least as confident as the threshold,
+            each with its track number.
+        """
+        self.received_tracker = tracker
+        self.received_persist = persist
+        return self._report(
+            image=image,
+            conf=conf,
+            prediction_settings=prediction_settings,
+            tracked=True,
+        )
+
+    def _report(
+        self,
+        *,
+        image: np.ndarray,
+        conf: float,
+        prediction_settings: dict[str, Any],
+        tracked: bool,
+    ) -> list[Results]:
+        """
+        :param tracked: Whether each detection carries its track number, as ultralytics
+            reports followed detections.
         :return: The predefined detections at least as confident as the threshold.
         """
         self.received_confidence = conf
@@ -163,13 +223,14 @@ class MockDetectionModel:
             [
                 [
                     *detection.box.corners_in(image),
+                    *([detection.track_id] if tracked else []),
                     detection.confidence,
                     detection.class_id,
                 ]
                 for detection in reported
             ],
             dtype=torch.float32,
-        ).reshape(-1, 6)
+        ).reshape(-1, 7 if tracked else 6)
         keypoints = (
             torch.tensor(
                 [

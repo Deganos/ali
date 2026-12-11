@@ -303,6 +303,19 @@ class SpatiallyNearestAnnotation(Annotation):
     ...
 
 
+@dataclass(kw_only=True)
+class TrackAnnotation(Annotation):
+    """
+    The number a tracker gave an object, which the object keeps in every image the
+    tracker follows it through.
+    """
+
+    track_id: int
+    """
+    The number of the object's track.
+    """
+
+
 @dataclass
 class TextAnnotation(Annotation):
     """Text annotation."""

@@ -18,9 +18,13 @@ from py_trees.common import Status
 import robokudo
 import robokudo.annotators.human_and_pose
 from robokudo.annotators.exceptions import NotAPoseModelException
-from robokudo.annotators.human_and_pose import HumanAndPoseAnnotator, PoseKeypoint
+from robokudo.annotators.human_and_pose import (
+    HumanAndPoseAnnotator,
+    PoseKeypoint,
+    Tracker,
+)
 from robokudo.cas import CASViews
-from robokudo.types.annotation import Classification, CloudAnnotation
+from robokudo.types.annotation import Classification, CloudAnnotation, TrackAnnotation
 from robokudo.types.core import Annotation
 from robokudo.types.cv import Rect
 from robokudo.types.human import KeypointAnnotation, KeypointKind
@@ -44,7 +48,9 @@ class PersonScene(BlackWallScene):
     """
 
     person_class_name: str = field(
-        default_factory=lambda: HumanAndPoseAnnotator.Descriptor.Parameters().person_class_name
+        default_factory=lambda: (
+            HumanAndPoseAnnotator.Descriptor.Parameters().person_class_name
+        )
     )
     """
     Name of the class the mock pose model reports persons as.
@@ -67,6 +73,11 @@ class PersonScene(BlackWallScene):
     person_confidence: float = 0.9
     """
     Confidence of the person detection.
+    """
+
+    person_track_id: int = 7
+    """
+    Number a tracker gives the person when the mock pose model follows it.
     """
 
     visible_keypoint_confidence: float = 0.95
@@ -106,6 +117,7 @@ class PersonScene(BlackWallScene):
             confidence=self.person_confidence,
             box=box,
             keypoints=self.person_keypoints(),
+            track_id=self.person_track_id,
         )
 
     def person_box_in(self, image: np.ndarray) -> Rect:
@@ -564,3 +576,61 @@ def test_visualization_without_depth_shows_no_point_clouds(
     annotator.compute()
 
     assert annotator.get_annotator_output_struct().geometries == []
+
+
+# %% following persons from image to image
+
+
+def test_without_a_tracker_each_image_is_detected_on_its_own(
+    model_loader: MockModelLoader, scene: PersonScene
+):
+    """
+    Left at its default, the annotator follows nobody: the model only predicts, and a
+    person carries no track number.
+    """
+    annotator = scene.annotator_in_pipeline(scene.descriptor())
+
+    annotator.compute()
+
+    assert model_loader.model.received_tracker is None
+    assert _annotations_of_type(_only_hypothesis(annotator), TrackAnnotation) == []
+
+
+@pytest.mark.parametrize("tracker", list(Tracker))
+def test_a_tracker_follows_the_persons_of_earlier_images_and_numbers_them(
+    model_loader: MockModelLoader, scene: PersonScene, tracker: Tracker
+):
+    """
+    With a tracker, the model keeps following the persons of the earlier images, and
+    each person carries the number of its track.
+    """
+    descriptor = scene.descriptor()
+    descriptor.parameters.tracker = tracker
+    annotator = scene.annotator_in_pipeline(descriptor)
+
+    annotator.compute()
+
+    assert model_loader.model.received_tracker == tracker
+    assert model_loader.model.received_persist is True
+    (track,) = _annotations_of_type(_only_hypothesis(annotator), TrackAnnotation)
+    assert track.track_id == scene.person_track_id
+
+
+def test_warming_up_does_not_start_any_track(
+    model_loader: MockModelLoader, scene: PersonScene
+):
+    """
+    The blank image the model is warmed up on is no image of the scene, so the tracker
+    never sees it.
+    """
+    descriptor = scene.descriptor()
+    descriptor.parameters.tracker = Tracker.BOT_SORT
+    descriptor.parameters.warmup_annotator = True
+
+    HumanAndPoseAnnotator(descriptor=descriptor).setup()
+
+    assert model_loader.model.received_tracker is None
+    assert (
+        model_loader.model.received_image_shape
+        == descriptor.parameters.warmup_image_shape
+    )

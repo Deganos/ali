@@ -1,3 +1,7 @@
+"""
+Fixtures shared by the RoboKudo tests.
+"""
+
 from __future__ import annotations
 
 # %% Imports
@@ -15,6 +19,12 @@ from pymongo.errors import ServerSelectionTimeoutError
 from py_trees.blackboard import Blackboard
 from rclpy.node import Node
 from semantic_digital_twin.adapters.ros.node_registry import ROSNodeRegistry
+from semantic_digital_twin.datastructures.camera_model import PinholeCameraModel
+from semantic_digital_twin.datastructures.camera_resolution import CameraResolution
+from semantic_digital_twin.datastructures.field_of_view import FieldOfView
+from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
+from semantic_digital_twin.robots.robot_parts import Camera
+from semantic_digital_twin.world_description.world_entity import Body
 
 import robokudo.defs
 import robokudo.world
@@ -23,6 +33,7 @@ from robokudo.descriptors.camera_configs.config_mongodb_playback import (
     MongoCameraConfig,
 )
 from robokudo.identifier import BBIdentifier
+from robokudo.types.camera import CameraObservation
 
 from .dataset.cup_on_counter import CupOnCounterRecording
 
@@ -191,6 +202,26 @@ def annotator_output_buffer() -> AnnotatorOutputPerPipelineMap:
     buffer = AnnotatorOutputPerPipelineMap()
     Blackboard().set("annotator_output_pipeline_map_buffer", buffer)
     return buffer
+
+
+# %% camera observations
+
+
+@pytest.fixture
+def unposed_camera_observation() -> CameraObservation:
+    """
+    Provide a camera observation before a world pose has been acquired.
+    """
+    root = Body(name=PrefixedName(name="optical_frame"))
+    model = PinholeCameraModel.from_field_of_view(
+        resolution=CameraResolution(), field_of_view=FieldOfView()
+    )
+    return CameraObservation(
+        camera=Camera(name=PrefixedName(name="camera"), root=root, camera_model=model),
+        effective_camera_model=model,
+        world_T_camera=None,
+        timestamp_nanoseconds=0,
+    )
 
 
 # %% recorded RGB-D frames

@@ -1,6 +1,7 @@
 """
 The kinds of things GPSR perception queries ask about, what every answer to them builds
-on, and the answers about postures, which need no model besides the pose detector.
+on, and the answers about any person and about postures, which need no model besides the
+pose detector.
 """
 
 from __future__ import annotations
@@ -117,6 +118,44 @@ class GenerateResult(BaseAnnotator):
         converter = Position2ODConverter()
         for position in positions:
             converter.convert(position, self.get_cas(), object_designator)
+
+
+# %% answers about any person
+class GenerateHumanResult(GenerateResult):
+    """
+    Answers queries for persons with every person in view.
+    """
+
+    def __init__(self, name: str = "GenerateHumanResult") -> None:
+        """
+        :param name: Name of this annotator in the tree.
+        """
+        super().__init__(name=name)
+
+    def update(self) -> Status:
+        """
+        Overrides :meth:`BaseAnnotator.update` to answer with every person in view.
+
+        :return: :attr:`Status.SUCCESS`.
+        """
+        query = self.get_cas().get(CASViews.QUERY)
+        query_result = []
+        for human_hypothesis in self.get_cas().filter_annotations_by_type(
+            HumanHypothesis
+        ):
+            object_designator = ObjectDesignator(type=query.obj.type)
+            self.add_identity(object_designator, human_hypothesis)
+            self.add_positions(
+                object_designator,
+                self.get_cas().filter_by_type(
+                    PositionAnnotation, human_hypothesis.annotations
+                ),
+            )
+            query_result.append(object_designator)
+
+        QueryHandler.send_answer(Query.Result(res=query_result))
+        self.feedback_message = "Query result generated."
+        return Status.SUCCESS
 
 
 # %% posture answers

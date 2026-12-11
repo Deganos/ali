@@ -32,7 +32,9 @@ from robokudo.types.annotation import (
     Classification,
     PoseAnnotation,
     PositionAnnotation,
+    TrackAnnotation,
 )
+from robokudo.types.cv import Point2D, Rect
 from robokudo.types.human import ActivityAnnotation
 from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix, Point3
 from typing_extensions import TYPE_CHECKING
@@ -763,6 +765,144 @@ def test_update_adds_new_semantic_labels_and_replaces_activities(
     entry = belief_state.find_by_id(1)
     assert entry.semantic_labels == ["Child", "Guest"]
     assert entry.activities == ["sitting"]
+
+
+# %% persons a tracker follows
+
+
+def cut_off_region(scene: GpsrScene, at_left_side: bool) -> Rect:
+    """
+    :param scene: The scene whose hypothesis region is moved.
+    :param at_left_side: Whether the region is to touch the left side of the color image
+        instead of the right one.
+    :return: The scene's hypothesis region, moved to touch that side of the image.
+    """
+    region = scene.hypothesis_region
+    left = 0 if at_left_side else scene.resolution.width - region.width
+    return Rect(
+        pos=Point2D(x=left, y=region.pos.y), width=region.width, height=region.height
+    )
+
+
+@pytest.fixture(params=[True, False], ids=["left side", "right side"])
+def at_left_side(request: pytest.FixtureRequest) -> bool:
+    """
+    :return: Whether a person is cut off at the left side of the image instead of the
+        right one.
+    """
+    return request.param
+
+
+def test_a_followed_person_stays_one_entry_however_far_its_position_jumps(
+    scene: GpsrScene, remembering: BeliefStateAnnotator, belief_state: BeliefState
+) -> None:
+    """
+    The position of a person half in view can jump by more than the match distance; its
+    track number still makes it the person already known.
+    """
+    scene.add_human(TrackAnnotation(track_id=3), position=[1.0, 0.0, 2.0])
+    remembering.update()
+    scene.cas.annotations.clear()
+    jumped = [1.0 + 2 * remembering.match_distance, 0.0, 2.0]
+    scene.add_human(TrackAnnotation(track_id=3), position=jumped)
+
+    remembering.update()
+
+    assert [entry.id for entry in belief_state.find_persons()] == [1]
+    assert coordinates_of(belief_state.find_by_id(1).position) == jumped
+
+
+def test_a_followed_person_cut_off_at_the_image_side_keeps_its_known_position(
+    scene: GpsrScene,
+    remembering: BeliefStateAnnotator,
+    belief_state: BeliefState,
+    clock: StoppedClock,
+    at_left_side: bool,
+) -> None:
+    """
+    A person cut off at the left or right edge of the image is still seen there, but the
+    position seen there misses part of the person, so the known position stays.
+    """
+    scene.add_human(TrackAnnotation(track_id=3), position=[1.0, 0.0, 2.0])
+    remembering.update()
+    scene.cas.annotations.clear()
+    clock.now += 5.0
+    scene.hypothesis_region = cut_off_region(scene, at_left_side)
+    scene.add_human(TrackAnnotation(track_id=3), position=[1.5, 0.0, 2.0])
+
+    remembering.update()
+
+    entry = belief_state.find_by_id(1)
+    assert [person.id for person in belief_state.find_persons()] == [1]
+    assert coordinates_of(entry.position) == [1.0, 0.0, 2.0]
+    assert entry.last_seen == clock.now
+
+
+def test_a_followed_person_seen_cut_off_is_remembered_only_once_wholly_in_view(
+    scene: GpsrScene,
+    remembering: BeliefStateAnnotator,
+    belief_state: BeliefState,
+    at_left_side: bool,
+) -> None:
+    """
+    A position seen at the image side misses part of the person, so a person seen only
+    there is remembered once the camera has it wholly in view, where it is seen then.
+    """
+    region_in_view = scene.hypothesis_region
+    scene.hypothesis_region = cut_off_region(scene, at_left_side)
+    scene.add_human(TrackAnnotation(track_id=3), position=[1.5, 0.0, 2.0])
+    remembering.update()
+    assert belief_state.find_persons() == []
+    scene.cas.annotations.clear()
+    scene.hypothesis_region = region_in_view
+    scene.add_human(TrackAnnotation(track_id=3), position=[1.0, 0.0, 2.0])
+
+    remembering.update()
+
+    assert [entry.id for entry in belief_state.find_persons()] == [1]
+    assert coordinates_of(belief_state.find_by_id(1).position) == [1.0, 0.0, 2.0]
+
+
+def test_a_person_followed_again_under_a_new_number_nearby_is_the_known_person(
+    scene: GpsrScene, remembering: BeliefStateAnnotator, belief_state: BeliefState
+) -> None:
+    """
+    A tracker that lost a person gives it a new number when it sees it again.
+
+    Seen near the known person, it is that person, and is followed under the new number
+    from then on.
+    """
+    scene.add_human(TrackAnnotation(track_id=3), position=[1.0, 0.0, 2.0])
+    remembering.update()
+    scene.cas.annotations.clear()
+    scene.add_human(TrackAnnotation(track_id=9), position=[1.1, 0.0, 2.0])
+    remembering.update()
+    scene.cas.annotations.clear()
+    jumped = [1.0 + 2 * remembering.match_distance, 0.0, 2.0]
+    scene.add_human(TrackAnnotation(track_id=9), position=jumped)
+
+    remembering.update()
+
+    assert [entry.id for entry in belief_state.find_persons()] == [1]
+    assert coordinates_of(belief_state.find_by_id(1).position) == jumped
+
+
+def test_a_person_without_track_cut_off_at_the_image_side_moves_as_before(
+    scene: GpsrScene, remembering: BeliefStateAnnotator, belief_state: BeliefState
+) -> None:
+    """
+    Without a tracker, a person seen near the known one moves it to where it was seen,
+    wherever in the image that was.
+    """
+    scene.add_human(position=[1.0, 0.0, 2.0])
+    remembering.update()
+    scene.cas.annotations.clear()
+    scene.hypothesis_region = cut_off_region(scene, at_left_side=True)
+    scene.add_human(position=[1.2, 0.0, 2.0])
+
+    remembering.update()
+
+    assert coordinates_of(belief_state.find_by_id(1).position) == [1.2, 0.0, 2.0]
 
 
 # %% forgetting

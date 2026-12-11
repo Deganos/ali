@@ -13,7 +13,8 @@ clearly visible keypoint.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import IntEnum, StrEnum
+from functools import partial
 from pathlib import Path
 
 import cv2
@@ -28,7 +29,7 @@ from robokudo.annotators.core import ThreadedAnnotator
 from robokudo.annotators.exceptions import NotAPoseModelException
 from robokudo.cas import CASViews
 from robokudo.defs import PACKAGE_NAME
-from robokudo.types.annotation import Classification, CloudAnnotation
+from robokudo.types.annotation import Classification, CloudAnnotation, TrackAnnotation
 from robokudo.types.cv import Rect
 from robokudo.types.human import (
     BodyKeypoint,
@@ -77,6 +78,26 @@ class PoseKeypoint(IntEnum):
     RIGHT_KNEE = 14
     LEFT_ANKLE = 15
     RIGHT_ANKLE = 16
+
+
+# %% trackers
+
+
+class Tracker(StrEnum):
+    """
+    The trackers ultralytics follows detections from image to image with, by the file
+    of their configuration.
+    """
+
+    BOT_SORT = "botsort.yaml"
+    """
+    BoT-SORT, which also makes up for the motion of the camera between images.
+    """
+
+    BYTE_TRACK = "bytetrack.yaml"
+    """
+    ByteTrack, which also follows detections of low confidence.
+    """
 
 
 # %% depth
@@ -192,6 +213,9 @@ class HumanAndPoseAnnotator(ThreadedAnnotator):
             """
 
             def __init__(self) -> None:
+                """
+                Set every parameter to its default.
+                """
                 self.models_directory: Path = (
                     ModuleLoader.get_module_path(PACKAGE_NAME) / "models"
                 )
@@ -258,6 +282,11 @@ class HumanAndPoseAnnotator(ThreadedAnnotator):
                 Radius in depth image pixels around each keypoint its cloud is built
                 from.
                 """
+                self.tracker: Tracker | None = None
+                """
+                The tracker that follows the persons from image to image and numbers
+                them, or None to detect the persons of every image on their own.
+                """
                 self.warmup_annotator: bool = True
                 """
                 Whether setup runs the model once, so that the first real detection is
@@ -299,22 +328,31 @@ class HumanAndPoseAnnotator(ThreadedAnnotator):
             str(parameters.models_directory / parameters.pretrained_model)
         )
         if parameters.warmup_annotator:
-            self._predict(np.zeros(parameters.warmup_image_shape, dtype=np.uint8))
+            self._predict(image=np.zeros(parameters.warmup_image_shape, dtype=np.uint8))
         return super().setup(**kwargs)
 
-    def _predict(self, image: npt.NDArray[np.uint8]) -> Results:
+    def _predict(
+        self, *, image: npt.NDArray[np.uint8], follows_tracks: bool = False
+    ) -> Results:
         """
         Run the pose model on an image with the configured confidence threshold and non-
         maximum suppression overlap.
 
         :param image: The color image to detect humans in.
+        :param follows_tracks: Whether the configured tracker follows the humans of the
+            earlier images into this one.
         :return: The humans the model detects in the image, with their bounding boxes,
-            confidences and keypoints.
+            confidences and keypoints, and with the numbers of their tracks if followed.
         """
         parameters: HumanAndPoseAnnotator.Descriptor.Parameters = (
             self.descriptor.parameters
         )
-        return self.model.predict(
+        detect = (
+            partial(self.model.track, persist=True, tracker=parameters.tracker)
+            if follows_tracks
+            else self.model.predict
+        )
+        return detect(
             image,
             conf=parameters.confidence_threshold,
             iou=parameters.non_maximum_suppression_overlap,
@@ -336,7 +374,10 @@ class HumanAndPoseAnnotator(ThreadedAnnotator):
             self.descriptor.parameters
         )
         depth_frame = self._depth_frame() if parameters.global_with_depth else None
-        result = self._predict(self.get_cas().get(CASViews.COLOR_IMAGE))
+        result = self._predict(
+            image=self.get_cas().get(CASViews.COLOR_IMAGE),
+            follows_tracks=parameters.tracker is not None,
+        )
 
         hypotheses = [
             self._hypothesis(result, index, depth_frame)
@@ -421,6 +462,10 @@ class HumanAndPoseAnnotator(ThreadedAnnotator):
                 kind=KeypointKind.IMAGE_POSITION,
             )
         )
+        if result.boxes.id is not None:
+            hypothesis.annotations.append(
+                TrackAnnotation(source=self.name, track_id=int(result.boxes.id[index]))
+            )
         if depth_frame is None:
             return hypothesis
 

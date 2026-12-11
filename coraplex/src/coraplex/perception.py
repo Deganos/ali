@@ -69,6 +69,7 @@ from coraplex.exceptions import (
 
 if TYPE_CHECKING:
     from geometry_msgs.msg import PoseStamped
+    from robokudo_msgs.action import Query
     from robokudo_msgs.msg import ObjectDesignator
     from semantic_digital_twin.robots.robot_parts import Camera
 
@@ -493,12 +494,21 @@ class RoboKudoQuerying:
         :return: The object designators the pipeline answered with.
         :raises PerceptionSourceUnavailable: If no pipeline serves the query action.
         """
+        return list(self.send_query(requested=requested).res)
+
+    def send_query(self, *, requested: ObjectDesignator) -> Query.Result:
+        """
+        :param requested: What the pipeline is asked for.
+        :return: The whole answer of the pipeline, including its text answer, which
+            carries what the pipeline remembers.
+        :raises PerceptionSourceUnavailable: If no pipeline serves the query action.
+        """
         from robokudo_msgs.action import Query
 
         client = ActionClient(self.ros_node, Query, self.action_name)
         if not client.wait_for_server(timeout_sec=self.server_timeout.total_seconds()):
             raise PerceptionSourceUnavailable(self.action_name)
-        return list(client.send_goal(Query.Goal(obj=requested)).result.res)
+        return client.send_goal(Query.Goal(obj=requested)).result
 
     @staticmethod
     def pose_in(world: World, pose_stamped: PoseStamped) -> Pose:

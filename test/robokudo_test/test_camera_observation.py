@@ -145,23 +145,6 @@ def test_camera_observation_returns_copy_with_pose():
 # %% Observation frame contract
 
 
-@pytest.fixture
-def unposed_camera_observation() -> CameraObservation:
-    """
-    Provide a camera observation before a world pose has been acquired.
-    """
-    root = Body(name=PrefixedName(name="optical_frame"))
-    model = PinholeCameraModel.from_field_of_view(
-        resolution=CameraResolution(), field_of_view=FieldOfView()
-    )
-    return CameraObservation(
-        camera=Camera(name=PrefixedName(name="camera"), root=root, camera_model=model),
-        effective_camera_model=model,
-        world_T_camera=None,
-        timestamp_nanoseconds=0,
-    )
-
-
 def test_observation_rejects_pose_without_reference_frame(
     unposed_camera_observation: CameraObservation,
 ) -> None:

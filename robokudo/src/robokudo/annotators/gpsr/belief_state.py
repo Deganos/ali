@@ -22,6 +22,7 @@ from robokudo.types.annotation import (
     Classification,
     PoseAnnotation,
     PositionAnnotation,
+    TrackAnnotation,
 )
 from robokudo.utils.annotator_helper import transform_pose_from_camera_to_world
 
@@ -69,6 +70,18 @@ class BeliefObservation:
 
     dimensions: list[float]
     """Observed extent along x, y and z, in meters."""
+
+    track_id: int | None = None
+    """
+    Number of the track a tracker follows the entity in, or None if no tracker follows
+    it.
+    """
+
+    locates_entity: bool = True
+    """
+    Whether :attr:`position` is where the entity is: false for an entity a tracker
+    follows while it is cut off at the left or right edge of the image.
+    """
 
 
 # %% belief entries
@@ -136,6 +149,8 @@ class BeliefEntry:
     """Current visibility status."""
     name: str
     """Name assigned to a person."""
+    track_id: int | None
+    """Number of the track the entity was last followed in, or None if never followed."""
 
     def __init__(self, entry_id: int, entity_type: EntityType, classname: str) -> None:
         """
@@ -158,6 +173,7 @@ class BeliefEntry:
         self.confidence = 0.0
         self.status = EntityStatus.VISIBLE
         self.name = "anonymous"
+        self.track_id = None
 
     def to_dict(self) -> dict[str, Any]:
         """
@@ -381,6 +397,10 @@ class BeliefStateAnnotator(robokudo.annotators.core.BaseAnnotator):
         :param hypothesis: Hypothesis that receives the entry, if given.
         """
         match = self._find_match(observation, entity_type)
+        if not observation.locates_entity and (
+            match is None or match.track_id != observation.track_id
+        ):
+            return
 
         if match is None:
             entry = BeliefEntry(
@@ -395,13 +415,17 @@ class BeliefStateAnnotator(robokudo.annotators.core.BaseAnnotator):
             entry.last_seen = now
             entry.confidence = observation.confidence
             entry.name = observation.name
+            entry.track_id = observation.track_id
             self._state.entries[entry.id] = entry
             BeliefStateAnnotator._next_id += 1
         else:
             entry = match
-            entry.position = observation.position
-            entry.orientation = observation.orientation
-            entry.dimensions = observation.dimensions
+            if observation.locates_entity:
+                entry.position = observation.position
+                entry.orientation = observation.orientation
+                entry.dimensions = observation.dimensions
+            if observation.track_id is not None:
+                entry.track_id = observation.track_id
             entry.last_seen = now
             entry.confidence = observation.confidence
             entry.status = EntityStatus.VISIBLE
@@ -442,8 +466,13 @@ class BeliefStateAnnotator(robokudo.annotators.core.BaseAnnotator):
         position = None
         orientation = Quaternion()
         dimensions = [0.0, 0.0, 0.0]
+        track_id = None
 
         for annotation in hypothesis.annotations:
+            if isinstance(annotation, TrackAnnotation):
+                track_id = annotation.track_id
+                continue
+
             if isinstance(annotation, robokudo.types.human.ActivityAnnotation):
                 if annotation.type and annotation.type not in activities:
                     activities.append(annotation.type)
@@ -499,6 +528,11 @@ class BeliefStateAnnotator(robokudo.annotators.core.BaseAnnotator):
         else:
             classname = "unknown"
 
+        region = hypothesis.roi.roi
+        cut_off_at_image_side = cas.color_image is not None and (
+            region.pos.x <= 0
+            or region.pos.x + region.width >= cas.color_image.shape[1] - 1
+        )
         return BeliefObservation(
             classname=classname,
             yolo_label=yolo_label,
@@ -509,6 +543,8 @@ class BeliefStateAnnotator(robokudo.annotators.core.BaseAnnotator):
             position=position,
             orientation=orientation,
             dimensions=dimensions,
+            track_id=track_id,
+            locates_entity=track_id is None or not cut_off_at_image_side,
         )
 
     def _find_match(
@@ -517,8 +553,16 @@ class BeliefStateAnnotator(robokudo.annotators.core.BaseAnnotator):
         """
         :param observation: Properties observed for the entity.
         :param entity_type: Kind of entity.
-        :return: The nearest matching entry within the configured distance, if any.
+        :return: The entry followed in the same track as the observation, else the
+            nearest matching entry within the configured distance, if any.
         """
+        if observation.track_id is not None:
+            for entry in self._state.entries.values():
+                if (
+                    entry.entity_type == entity_type
+                    and entry.track_id == observation.track_id
+                ):
+                    return entry
         best = None
         best_distance = self.match_distance
         for entry in self._state.entries.values():

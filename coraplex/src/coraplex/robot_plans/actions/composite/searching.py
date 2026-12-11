@@ -1,9 +1,10 @@
 """
-Actions that look around for an object until they detect it.
+Actions that look around for an object until they detect it, or for humans in a room.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -11,6 +12,7 @@ from typing_extensions import Callable, Self
 
 from coraplex.datastructures.enums import DetectionTechnique
 from coraplex.locations.base import Location
+from coraplex.perception import RoboKudoQuery, RoboKudoQueryTask
 from coraplex.locations.locations import (
     ClearViewLocation,
     CloseVisibilityLocation,
@@ -32,6 +34,7 @@ from coraplex.robot_plans.mixins import HasCameraParameter, HasPlanarGoalPosePar
 from cramph.composites import TryInOrder
 from cramph.context import StatechartContext
 from cramph.data_types import LifeCycleValue
+from cramph.monitors import CountSimulationTimeSeconds, Print
 from cramph.node import StatechartNode
 from krrood.entity_query_language.factories import a, entity, variable
 from krrood_spatial_math.spatial_types import (
@@ -53,6 +56,7 @@ from semantic_digital_twin.semantic_annotations.mixins import (
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Floor,
     Furniture,
+    Human,
     Room,
 )
 from semantic_digital_twin.world_description.geometry import VolumetricBoundingBox
@@ -595,3 +599,111 @@ class SearchRoomAction(SequentialAction, HasCameraParameter):
             if isinstance(candidate, HasSupportingSurface)
             and not isinstance(candidate, HasCaseAsRootBody)
         ]
+
+
+# %% searching a room for humans
+
+
+@dataclass(eq=False, repr=False, kw_only=True)
+class SearchRoomForHumansAction(SequentialAction):
+    """
+    Drives to the middle of a room and turns once around there in small steps, asking
+    RoboKudo about the view after every step.
+    """
+
+    room: Room
+    """
+    The room searched.
+    """
+
+    query: RoboKudoQuery | None = field(
+        default_factory=lambda: RoboKudoQuery.from_semantic_annotation(
+            semantic_annotation=Human
+        )
+    )
+    """
+    What RoboKudo is asked about every view, or None to only look around.
+    """
+
+    heading_step: float = math.radians(10)
+    """
+    By how much the robot turns at most between two views, in radians.
+
+    Steps smaller than the camera's view let a tracker follow a person from one view
+    into the next.
+    """
+
+    pause_at_each_heading: float = 1.0
+    """
+    How long the robot stands still at each heading before it looks, in seconds of
+    simulation time.
+    """
+
+    obstacle_clearance: float = PathPlanningNavigateAction.obstacle_clearance
+    """
+    How much further than its radius the base keeps away from obstacles, in m, on its
+    way to the middle of :attr:`room` and where it stands there.
+    """
+
+    def create_steps(self) -> list[StatechartNode]:
+        standing_point = self._standing_point()
+        heading_count = math.ceil(2 * math.pi / self.heading_step)
+        steps: list[StatechartNode] = [
+            PathPlanningNavigateAction(
+                planar_goal_pose=Pose2D.from_xy_yaw(
+                    x=standing_point.x,
+                    y=standing_point.y,
+                    reference_frame=self.world.root,
+                ),
+                obstacle_clearance=self.obstacle_clearance,
+            )
+        ]
+        for heading in range(1, heading_count + 1):
+            steps.append(
+                NavigateAction(
+                    planar_goal_pose=Pose2D.from_xy_yaw(
+                        x=standing_point.x,
+                        y=standing_point.y,
+                        yaw=heading * 2 * math.pi / heading_count,
+                        reference_frame=self.world.root,
+                    )
+                )
+            )
+            steps.append(CountSimulationTimeSeconds(seconds=self.pause_at_each_heading))
+            if self.query is not None:
+                steps.append(
+                    TryInOrder(
+                        nodes=[
+                            RoboKudoQueryTask(query=self.query),
+                            Print(message="RoboKudo reported nothing at this heading"),
+                        ]
+                    )
+                )
+        return steps
+
+    def _standing_point(self) -> Point3:
+        """
+        :return: The place nearest the middle of :attr:`room` where the robot's base
+            fits, in the frame of the world.
+        """
+        middle = (
+            self.room.floor.root.collision.as_bounding_box_collection_in_frame(
+                self.world.root
+            )
+            .bounding_box()
+            .center
+        )
+        free_space = self.room.floor.navigable_space(
+            robot=self.robot, margin=self.obstacle_clearance
+        )
+        return self.world.transform(
+            free_space.nearest_free_point(
+                point=Point3(
+                    float(middle.x),
+                    float(middle.y),
+                    0.0,
+                    reference_frame=self.world.root,
+                )
+            ),
+            self.world.root,
+        )

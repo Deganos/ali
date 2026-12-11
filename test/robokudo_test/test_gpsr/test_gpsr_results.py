@@ -19,6 +19,8 @@ from robokudo.annotators.gpsr.gpsr_results import (
 )
 from robokudo.annotators.gpsr.query_answers import (
     GenerateHumanPostureResult,
+    GenerateHumanResult,
+    QueryType,
     create_camera_header,
 )
 from robokudo.annotators.gpsr.human_activity_annotator import (
@@ -129,8 +131,9 @@ class AnsweredQuery:
             [],
             lambda: vision_language_answer("blue jeans"),
         ),
+        AnsweredQuery(GenerateHumanResult, [], standing_rule),
     ],
-    ids=["posture", "waving", "pointing", "activity", "vision language"],
+    ids=["posture", "waving", "pointing", "activity", "vision language", "any person"],
 )
 def answered_query(request: pytest.FixtureRequest) -> AnsweredQuery:
     """
@@ -239,6 +242,29 @@ def test_header_names_the_camera_frame_and_the_image_time(scene: GpsrScene) -> N
 
     assert header.frame_id == str(scene.camera_body.name)
     assert (header.stamp.sec, header.stamp.nanosec) == (12, 345)
+
+
+# %% person results
+
+
+def test_every_person_in_view_is_answered_whatever_they_do(scene: GpsrScene) -> None:
+    """
+    A query for persons without further conditions is answered with every person in
+    view.
+    """
+    scene.query.obj.type = QueryType.HUMAN
+    annotator = GenerateHumanResult()
+    scene.place_in_pipeline(annotator)
+    scene.add_human(sitting_rule())
+    scene.add_human()
+
+    status = annotator.update()
+
+    assert status == Status.SUCCESS
+    assert [designator.type for designator in scene.sent_answer().res] == [
+        QueryType.HUMAN,
+        QueryType.HUMAN,
+    ]
 
 
 # %% posture results

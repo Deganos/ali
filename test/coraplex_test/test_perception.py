@@ -45,6 +45,7 @@ from coraplex.perception import (
     CameraFrameCapture,
     RoboKudoPerception,
     RoboKudoQuery,
+    RoboKudoQuerying,
     RoboKudoQueryTask,
     WorldPerception,
 )
@@ -605,11 +606,16 @@ class RecordedQueryServer:
     """
 
     def __init__(
-        self, node_name: str, action_name: str, reports: list[ReportedObject]
+        self,
+        node_name: str,
+        action_name: str,
+        reports: list[ReportedObject],
+        text_result: str = "",
     ) -> None:
         from robokudo_msgs.action import Query
 
         self.reports = reports
+        self.text_result = text_result
         self.received_types = []
         self.received_designators = []
         self.node = rclpy.create_node(node_name)
@@ -648,7 +654,7 @@ class RecordedQueryServer:
                     pose=[pose_stamped],
                 )
             )
-        return Query.Result(res=designators)
+        return Query.Result(res=designators, text_result=self.text_result)
 
     def stop(self):
         self.server.destroy()
@@ -680,11 +686,18 @@ def query_server_reporting(rclpy_node):
     pytest.importorskip("robokudo_msgs")
     started = []
 
-    def start(reports: list[ReportedObject]) -> RecordedQueryServer:
+    def start(
+        reports: list[ReportedObject], text_result: str = ""
+    ) -> RecordedQueryServer:
+        """
+        Start a stand-in pipeline answering every query with ``reports`` and
+        ``text_result``.
+        """
         server = RecordedQueryServer(
             node_name="robokudo_stand_in",
             action_name="robokudo/query",
             reports=reports,
+            text_result=text_result,
         )
         started.append(server)
         return server
@@ -1316,6 +1329,22 @@ def test_robokudo_query_task_fails_when_the_pipeline_reports_nothing(
     task.on_start()
 
     assert task.on_tick() == ObservationStateValue.FALSE
+
+
+def test_a_sent_query_keeps_the_text_answer_of_the_pipeline(
+    rclpy_node, query_server_reporting
+) -> None:
+    """
+    A pipeline answers some queries, such as recalling what it remembers, only in its
+    text answer, so sending a query keeps that text.
+    """
+    server = query_server_reporting([], text_result="the remembered persons")
+
+    result = RoboKudoQuerying(ros_node=rclpy_node).send_query(
+        requested=RoboKudoQuery(object_type="recall").to_object_designator()
+    )
+
+    assert result.text_result == server.text_result
 
 
 def test_robokudo_query_task_survives_a_json_round_trip(

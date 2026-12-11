@@ -37,6 +37,11 @@ class AnalysisEngineModule(StrEnum):
     Detects the objects of the kind a query names.
     """
 
+    HUMAN_TRACKING = "human_tracking"
+    """
+    Follows humans from image to image, remembers where they are and recalls them.
+    """
+
     GPSR = "gpsr.gpsr_implementation"
     """
     Answers the queries of the General Purpose Service Robot task.
