@@ -45,7 +45,9 @@ from coraplex.plans.executors import (
     PlanExecutor,
     RealRobotPlanExecutor,
 )
+from coraplex.plans.plan_transformation import PlanRewriting
 from coraplex.robot_plans.actions.core.navigation import FaceAtAction
+from coraplex.robot_plans.plan_transformations import DetectWithRoboKudo
 from coraplex.robot_plans.transformation_by_room import RoomVisitPlanner
 from cramph.composites import Sequence
 from cramph.context import ContextExtension, StatechartContext
@@ -425,9 +427,10 @@ class GeneratedCommandDemonstration(RobotDemonstration):
     stays where the fingers hold it."""
 
     analysis_engine: AnalysisEngineProcess | None = None
-    """The RoboKudo pipeline the plan asks to detect people, or ``None`` to find people
-    without perception. A physically simulated run perceives through
-    :attr:`simulated_perception`, which looks through the simulated head camera."""
+    """The RoboKudo pipeline the plan asks to detect people and the objects it searches
+    for, or ``None`` to find both without perception, from the world model. A physically
+    simulated run perceives through :attr:`simulated_perception`, which looks through the
+    simulated head camera."""
 
     query: RoboKudoQuery = field(
         default_factory=lambda: RoboKudoQuery(object_type=DetectedObjectType.HUMAN)
@@ -528,7 +531,12 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         extensions: list[ContextExtension] = [RobotAccess(robot=robot)]
         if self.analysis_engine is None:
             return extensions
-        extensions.append(PersonDetection(query=self.query))
+        extensions.extend(
+            [
+                PersonDetection(query=self.query),
+                PlanRewriting(transformations=[DetectWithRoboKudo()]),
+            ]
+        )
         return extensions
 
     def tear_down(self) -> None:
@@ -1018,7 +1026,8 @@ def main(
     :param uses_real_robot: Whether the real HSR carries out the command, through the
         Giskard it runs, instead of the HSR simulated in MuJoCo.
     :param headless: Whether the physics runs without a viewer.
-    :param perceives: Whether RoboKudo is started and asked to detect the person.
+    :param perceives: Whether RoboKudo is started and asked to detect the person and the
+        objects the plan searches for.
     :param instruction: The command the robot receives at the instruction point, or
         ``None`` to hear it through the microphone there.
     :param plan_model_path: The GGUF file of the model that writes the plans for the
@@ -1039,7 +1048,9 @@ def main(
         ),
         analysis_engine=(
             AnalysisEngineProcess(
-                analysis_engine=AnalysisEngineModule.HUMAN_DETECTION, shows_views=False
+                analysis_engine=AnalysisEngineModule.HUMAN_AND_OBJECT_DETECTION,
+                shows_views=False,
+                startup_timeout=timedelta(minutes=10),
             )
             if perceives
             else None

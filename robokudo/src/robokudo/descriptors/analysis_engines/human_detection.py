@@ -58,9 +58,27 @@ class AnalysisEngine(AnalysisEngineInterface):
         :return: The pipeline that reads the camera, detects humans and answers the
             route a query selects.
         """
-        camera = CollectionReaderAnnotator(
-            descriptor=CollectionReaderDescriptorFactory.create_descriptor("hsr_ros2")
+        pipeline = Pipeline("HumanDetection")
+        pipeline.add_children(
+            [
+                pipeline_init(),
+                QueryAnnotator(),
+                CollectionReaderAnnotator(
+                    descriptor=CollectionReaderDescriptorFactory.create_descriptor(
+                        "hsr_ros2"
+                    )
+                ),
+                ImagePreprocessorAnnotator(),
+                self.create_detection_subtree(),
+            ]
         )
+        return pipeline
+
+    def create_detection_subtree(self) -> Sequence:
+        """
+        :return: What the pipeline runs once it has read the camera: detecting and
+            locating humans, then answering the route a query selects.
+        """
         human_descriptor = HumanAndPoseAnnotator.Descriptor()
         human_descriptor.parameters.global_with_depth = True
 
@@ -98,16 +116,12 @@ class AnalysisEngine(AnalysisEngineInterface):
                 filter_fn=select_route,
             )
         )
-        pipeline = Pipeline("HumanDetection")
-        pipeline.add_children(
+        subtree = Sequence("Detecting humans", memory=True)
+        subtree.add_children(
             [
-                pipeline_init(),
-                QueryAnnotator(),
-                camera,
-                ImagePreprocessorAnnotator(),
                 HumanAndPoseAnnotator(descriptor=human_descriptor),
                 ClusterPositionAnnotator(),
                 task_scheduling,
             ]
         )
-        return pipeline
+        return subtree

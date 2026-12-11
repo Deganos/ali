@@ -37,6 +37,11 @@ class AnalysisEngineModule(StrEnum):
     Detects the objects of the kind a query names.
     """
 
+    HUMAN_AND_OBJECT_DETECTION = "human_and_object_detection"
+    """
+    Detects humans for a human query and the objects of the kind any other query names.
+    """
+
     GPSR = "gpsr.gpsr_implementation"
     """
     Answers the queries of the General Purpose Service Robot task.

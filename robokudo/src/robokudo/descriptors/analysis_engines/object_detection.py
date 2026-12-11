@@ -115,9 +115,27 @@ class AnalysisEngine(AnalysisEngineInterface):
         :return: The pipeline that reads the camera, searches for the words of the
             queried kind, and answers with where it found them.
         """
-        camera = CollectionReaderAnnotator(
-            descriptor=CollectionReaderDescriptorFactory.create_descriptor("hsr_ros2")
+        pipeline = Pipeline("ObjectDetection")
+        pipeline.add_children(
+            [
+                pipeline_init(),
+                QueryAnnotator(),
+                CollectionReaderAnnotator(
+                    descriptor=CollectionReaderDescriptorFactory.create_descriptor(
+                        "hsr_ros2"
+                    )
+                ),
+                ImagePreprocessorAnnotator(),
+                self.create_detection_subtree(),
+            ]
         )
+        return pipeline
+
+    def create_detection_subtree(self) -> Sequence:
+        """
+        :return: What the pipeline runs once it has read the camera: searching for the
+            words of the queried kind, then answering with where it found them.
+        """
         detector_descriptor = OpenVocabularyObjectDetectionAnnotator.Descriptor()
         detector_parameters = detector_descriptor.parameters
         detector_parameters.precision_mode = True
@@ -167,13 +185,9 @@ class AnalysisEngine(AnalysisEngineInterface):
                 filter_fn=select_route,
             )
         )
-        pipeline = Pipeline("ObjectDetection")
-        pipeline.add_children(
+        subtree = Sequence("Detecting objects", memory=True)
+        subtree.add_children(
             [
-                pipeline_init(),
-                QueryAnnotator(),
-                camera,
-                ImagePreprocessorAnnotator(),
                 task_scheduling,
                 detector,
                 LambdaFunctionAnnotator(
@@ -185,4 +199,4 @@ class AnalysisEngine(AnalysisEngineInterface):
                 GenerateQueryResult(),
             ]
         )
-        return pipeline
+        return subtree

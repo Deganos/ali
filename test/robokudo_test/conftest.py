@@ -1,3 +1,7 @@
+"""
+Fixtures shared by the RoboKudo tests.
+"""
+
 from __future__ import annotations
 
 # %% Imports
@@ -6,6 +10,7 @@ import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import py_trees
 import pytest
@@ -18,6 +23,11 @@ from semantic_digital_twin.adapters.ros.node_registry import ROSNodeRegistry
 
 import robokudo.defs
 import robokudo.world
+from robokudo.annotators import open_vocabulary_object_detection_annotator
+from robokudo.annotators.open_vocabulary_object_detection_annotator import (
+    Owlv2ForObjectDetection,
+    Owlv2Processor,
+)
 from robokudo.annotators.outputs import AnnotatorOutputPerPipelineMap
 from robokudo.descriptors.camera_configs.config_mongodb_playback import (
     MongoCameraConfig,
@@ -178,6 +188,22 @@ def isolate_semantic_world() -> Iterator[None]:
     yield
     robokudo.world.get_object_belief_states().clear()
     robokudo.world.init_world_with_entity_tracker()
+
+
+# %% open-vocabulary detection without its models
+
+
+@pytest.fixture
+def stubbed_open_vocabulary_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Stand in for the detection and segmentation models of the open-vocabulary detector,
+    so that building a pipeline with it loads none of them.
+    """
+    monkeypatch.setattr(Owlv2Processor, "from_pretrained", MagicMock())
+    monkeypatch.setattr(Owlv2ForObjectDetection, "from_pretrained", MagicMock())
+    monkeypatch.setattr(
+        open_vocabulary_object_detection_annotator, "SegmentAnythingModel", MagicMock()
+    )
 
 
 # %% annotator visualization output

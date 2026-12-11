@@ -5,18 +5,13 @@ Tests for the analysis engine that finds the objects of the kind a query names.
 from __future__ import annotations
 
 # %% imports
-from unittest.mock import MagicMock
-
 import pytest
 from typing_extensions import TYPE_CHECKING
 
-from robokudo.annotators import open_vocabulary_object_detection_annotator
 from robokudo.annotators.cluster_position import ClusterPositionAnnotator
 from robokudo.annotators.mask_point_cloud import MaskPointCloudAnnotator
 from robokudo.annotators.open_vocabulary_object_detection_annotator import (
     OpenVocabularyObjectDetectionAnnotator,
-    Owlv2ForObjectDetection,
-    Owlv2Processor,
 )
 from robokudo.annotators.query import GenerateQueryResult
 from robokudo.defs import PACKAGE_NAME
@@ -39,15 +34,12 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture
-def pipeline_without_models(node: Node, monkeypatch: pytest.MonkeyPatch) -> Pipeline:
+def pipeline_without_models(
+    node: Node, stubbed_open_vocabulary_models: None
+) -> Pipeline:
     """
     The pipeline of the engine, whose detection and segmentation models are stand-ins.
     """
-    monkeypatch.setattr(Owlv2Processor, "from_pretrained", MagicMock())
-    monkeypatch.setattr(Owlv2ForObjectDetection, "from_pretrained", MagicMock())
-    monkeypatch.setattr(
-        open_vocabulary_object_detection_annotator, "SegmentAnythingModel", MagicMock()
-    )
     return AnalysisEngine().implementation()
 
 

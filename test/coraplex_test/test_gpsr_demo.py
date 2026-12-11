@@ -21,6 +21,7 @@ from coraplex.robot_plans.exceptions import NoPersonFound
 from coraplex.perception import CameraFrameCapture
 from coraplex.plans.context_extensions import RobotAccess
 from coraplex.plans.executors import RealRobotPlanExecutor
+from coraplex.plans.plan_transformation import PlanRewriting
 from coraplex.robot_plans.actions.composite.exceptions import NoFreeSpotInFrontOfPerson
 from coraplex.robot_plans.actions.composite.searching import FindPersonAction
 from coraplex.robot_plans.generated_commands import (
@@ -30,9 +31,13 @@ from coraplex.robot_plans.generated_commands import (
     PersonDetection,
     WorldReferenceResolver,
 )
+from coraplex.robot_plans.plan_transformations import DetectWithRoboKudo
 from cramph.context import StatechartContext
 from krrood.adapters.json_serializer import from_json, to_json
-from robokudo.analysis_engine_process import AnalysisEngineProcess
+from robokudo.analysis_engine_process import (
+    AnalysisEngineModule,
+    AnalysisEngineProcess,
+)
 from robokudo.io.simulated_camera import RoboKudoSimulatedPerception
 from semantic_digital_twin.adapters.multi_sim import MujocoSim
 from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix
@@ -710,13 +715,57 @@ def test_real_robot_context_lets_the_plan_detect_people_without_capturing_frames
     """
     real_robot_demonstration.start_simulation(demonstration_world)
 
-    [robot_access, person_detection] = (
+    [robot_access, person_detection, plan_rewriting] = (
         real_robot_demonstration.build_context_extensions(demonstration_world)
     )
 
     assert isinstance(robot_access, RobotAccess)
     assert isinstance(person_detection, PersonDetection)
     assert person_detection.query is real_robot_demonstration.query
+    assert isinstance(plan_rewriting, PlanRewriting)
+
+
+def test_perceiving_lets_the_plan_detect_what_it_searches_for_with_robokudo(
+    real_robot_demonstration: RobotDemonstration, demonstration_world: World
+) -> None:
+    """
+    With perception, every detection of the plan, such as those of a search for an
+    object, asks RoboKudo instead of the world model.
+    """
+    [plan_rewriting] = [
+        extension
+        for extension in real_robot_demonstration.build_context_extensions(
+            demonstration_world
+        )
+        if isinstance(extension, PlanRewriting)
+    ]
+
+    assert [
+        type(transformation) for transformation in plan_rewriting.transformations
+    ] == [DetectWithRoboKudo]
+
+
+def test_perceiving_starts_the_engine_that_detects_humans_and_objects(
+    gpsr_demo: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    One RoboKudo answers the plan, so the demonstration starts the engine that detects
+    both the persons the plan finds and the objects it searches for.
+    """
+    run_demonstrations = []
+    monkeypatch.setattr(
+        gpsr_demo.InstructionPointDemonstration,
+        "run",
+        lambda demonstration: run_demonstrations.append(demonstration),
+    )
+
+    gpsr_demo.main(uses_real_robot=True, perceives=True, instruction="")
+
+    [demonstration] = run_demonstrations
+    assert (
+        demonstration.analysis_engine.analysis_engine
+        == AnalysisEngineModule.HUMAN_AND_OBJECT_DETECTION
+    )
 
 
 def test_tearing_down_a_real_robot_run_stops_the_analysis_engine(
