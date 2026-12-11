@@ -27,9 +27,13 @@ from coraplex.robot_plans.exceptions import (
     NothingToFind,
     ObjectNotGraspable,
     ObjectNotInRoom,
+    ObjectOutsideEveryRoom,
     UnmappedActionType,
 )
-from coraplex.robot_plans.actions.composite.searching import FindPersonAction
+from coraplex.robot_plans.actions.composite.searching import (
+    FindPersonAction,
+    SearchRoomAction,
+)
 from coraplex.robot_plans.actions.composite.transporting import (
     ManipulationAtStandingPoseAction,
 )
@@ -326,23 +330,6 @@ def test_navigation_to_the_room_the_robot_stands_in_keeps_its_place(
     assert (float(target.x), float(target.y)) == pytest.approx((kitchen_x, kitchen_y))
 
 
-def test_finding_an_object_drives_to_the_object(
-    payload: dict[str, Any], context: StatechartContext
-) -> None:
-    """
-    Finding an object the world already holds drives to where the object stands.
-    """
-    command = GeneratedCommand.from_json(payload, "go there", context)
-    finding = command.plans[1].actions[1]
-    apple = context.world.get_semantic_annotation_by_name("apple")
-    assert isinstance(finding.action, NavigateAction)
-    assert finding.object_annotation is apple
-    assert numpy.allclose(
-        finding.action.planar_goal_pose.to_np(),
-        Pose2D.from_pose(apple.root.global_pose).to_np(),
-    )
-
-
 # %% Rejecting steps that cannot be mapped
 
 
@@ -630,6 +617,129 @@ def test_no_person_in_the_room_the_plan_drove_to_raises(
         GeneratedCommand.from_json(
             {PayloadKey.PLANS: [[living_room_step, find_person_step]]},
             "ask the person in the living room",
+            context,
+        )
+
+
+# %% Searching for the object a step finds
+
+
+@pytest.fixture
+def find_apple_step() -> dict[str, str]:
+    """
+    A step that finds the apple without naming a room.
+    """
+    return {PayloadKey.ACTION: ActionType.FIND, PayloadKey.OBJECT: "apple"}
+
+
+def searched_room_after(
+    steps: list[dict[str, str]], context: StatechartContext
+) -> Room:
+    """
+    :param steps: The steps of one plan, the last of which finds an object.
+    :param context: The context the plan runs in.
+    :return: The room the last step searches.
+    """
+    command = GeneratedCommand.from_json({PayloadKey.PLANS: [steps]}, "", context)
+    return command.plans[0].actions[-1].action.room
+
+
+def test_finding_an_object_searches_a_room_for_its_kind(
+    context: StatechartContext, find_apple_step: dict[str, str]
+) -> None:
+    """
+    Finding an object searches the surfaces of a room for an object of its kind, wherever
+    the world model places it.
+    """
+    apple = context.world.get_semantic_annotation_by_name("apple")
+
+    finding = PlannedAction.from_json(find_apple_step, context)
+
+    assert isinstance(finding.action, SearchRoomAction)
+    assert finding.action.object_type is type(apple)
+    assert finding.object_annotation is apple
+
+
+def test_finding_an_object_searches_the_room_it_stands_in(
+    context: StatechartContext, find_apple_step: dict[str, str]
+) -> None:
+    """
+    Finding an object without naming a room, before the plan drove to one, searches the
+    room the world model places the object in.
+    """
+    [kitchen_annotation] = context.world.get_semantic_annotations_by_type(Kitchen)
+
+    assert searched_room_after([find_apple_step], context) is kitchen_annotation
+
+
+def test_finding_an_object_searches_the_room_the_plan_drove_to(
+    context: StatechartContext,
+    living_room_step: dict[str, str],
+    find_apple_step: dict[str, str],
+) -> None:
+    """
+    Finding an object without naming a room searches the room the plan drove to, not the
+    one the world model places the object in.
+    """
+    [living_room_annotation] = context.world.get_semantic_annotations_by_type(
+        LivingRoom
+    )
+
+    assert (
+        searched_room_after([living_room_step, find_apple_step], context)
+        is living_room_annotation
+    )
+
+
+def test_finding_an_object_searches_the_room_the_step_names(
+    context: StatechartContext,
+) -> None:
+    """
+    A room the finding step names is searched, not the room the plan drove to before.
+    """
+    [living_room_annotation] = context.world.get_semantic_annotations_by_type(
+        LivingRoom
+    )
+    steps = [
+        {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "kitchen"},
+        {
+            PayloadKey.ACTION: ActionType.FIND,
+            PayloadKey.OBJECT: "banana",
+            PayloadKey.LOCATION: "living room",
+        },
+    ]
+
+    assert searched_room_after(steps, context) is living_room_annotation
+
+
+def test_searching_keeps_the_obstacle_clearance_of_the_mapper(
+    context: StatechartContext, find_apple_step: dict[str, str]
+) -> None:
+    """
+    Searching for an object keeps the obstacle clearance the plan's mapper keeps on its
+    way to and where it stands at each surface.
+    """
+    finding = PlannedAction.from_json(find_apple_step, context)
+
+    assert finding.action.obstacle_clearance == ActionMapper.obstacle_clearance
+
+
+def test_finding_an_object_outside_every_room_raises(
+    context: StatechartContext,
+) -> None:
+    """
+    An object that stands in no room cannot be searched for without a room to search.
+    """
+    with context.world.modify_world():
+        Milk.create_with_new_body_in_world(
+            name="stray_milk",
+            world=context.world,
+            world_root_T_self=HomogeneousTransformationMatrix.from_xyz_rpy(x=20, y=20),
+        )
+
+    with pytest.raises(ObjectOutsideEveryRoom):
+        PlannedAction.from_json(
+            {PayloadKey.ACTION: ActionType.FIND, PayloadKey.OBJECT: "stray_milk"},
             context,
         )
 

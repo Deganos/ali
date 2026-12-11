@@ -26,6 +26,7 @@ from coraplex.robot_plans.exceptions import (
     NothingToFind,
     ObjectNotGraspable,
     ObjectNotInRoom,
+    ObjectOutsideEveryRoom,
     UnmappedActionType,
 )
 from semantic_digital_twin.robots.robot_parts import AbstractRobot, Arm
@@ -39,14 +40,16 @@ from coraplex.perception import RoboKudoQuery
 from coraplex.plans.context_extensions import RobotAccess
 from coraplex.querying.grasp_closeness import GraspsByCloseness
 from coraplex.robot_plans.actions.base import Action
-from coraplex.robot_plans.actions.composite.searching import FindPersonAction
+from coraplex.robot_plans.actions.composite.searching import (
+    FindPersonAction,
+    SearchRoomAction,
+)
 from coraplex.robot_plans.actions.composite.transporting import (
     ManipulationAtStandingPoseAction,
     MoveAndPickUpAction,
     MoveAndPlaceAction,
 )
 from coraplex.robot_plans.actions.core.navigation import (
-    NavigateAction,
     PathPlanningNavigateAction,
 )
 from coraplex.robot_plans.actions.core.placing import YawKeepingPlaceAction
@@ -657,20 +660,34 @@ class ActionMapper:
         ).place(held_object, target_location)
 
     def create_finding(
-        self, named_object: HasRootBody | None, person: Human | None
+        self,
+        named_object: HasRootBody | None,
+        person: Human | None,
+        *,
+        room: Room | None = None,
     ) -> Action:
         """
         :param named_object: The object the step looks for, if any.
         :param person: The person the step looks for, if any.
-        :return: Driving to the object, else to the person, asking the perception to
+        :param room: The room to search for the object; ``None`` searches the room the
+            world model places it in.
+        :return: Searching the open surfaces of the room for an object of the kind of
+            ``named_object``, else driving to the person, asking the perception to
             detect them if the context lets it.
         :raises NothingToFind: If the step looks for neither.
+        :raises ObjectOutsideEveryRoom: If no room is given and the object stands in
+            none.
         """
-        # TODO: FIND currently only a placeholder, only works with objects already in the SemDT, find action has
-        #  to be implemented first to completely implement this feature
         if named_object is not None:
-            return NavigateAction(
-                planar_goal_pose=Pose2D.from_pose(named_object.root.global_pose)
+            searched_room = (
+                find_the_room_of_an_object(named_object) if room is None else room
+            )
+            if searched_room is None:
+                raise ObjectOutsideEveryRoom(searched_object=named_object)
+            return SearchRoomAction(
+                object_type=type(named_object),
+                room=searched_room,
+                obstacle_clearance=self.obstacle_clearance,
             )
         if person is None:
             raise NothingToFind()
@@ -763,7 +780,8 @@ class PlannedAction:
         :param context: The context of the plan the action runs in, whose robot performs
             it in its world.
         :param room_gone_to: The room the plan sent the robot to before this action, in
-            which a person is searched for if the action names no place.
+            which a person is searched for if the action names no place, and an object
+            if it names no room.
         :return: The action it describes.
         :raises MissingActionArgument: If the action lacks an argument its kind needs.
         :raises UnmappedActionType: If the robot cannot perform this kind of action.
@@ -809,7 +827,11 @@ class PlannedAction:
             case ActionType.PLACE:
                 action = mapper.create_placing(named_object, location_type, location)
             case ActionType.FIND:
-                action = mapper.create_finding(named_object, person)
+                action = mapper.create_finding(
+                    named_object,
+                    person,
+                    room=location if isinstance(location, Room) else room_gone_to,
+                )
             case _:
                 raise UnmappedActionType(action=action_name)
 
@@ -838,8 +860,9 @@ class GeneratedPlan:
         cls, *, data: list[dict[str, str]], context: StatechartContext
     ) -> Self:
         """
-        A person is searched for in the room the plan last sent the robot to, unless the
-        step names a place or the plan has since gone to a place or object.
+        A person or an object is searched for in the room the plan last sent the robot
+        to, unless the step names a place for the person or a room for the object, or the
+        plan has since gone to a place or object.
 
         :param data: The actions of one generated plan.
         :param context: The context the plan runs in.

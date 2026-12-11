@@ -157,6 +157,31 @@ class NothingToFind(DataclassException):
         )
 
 
+@dataclass(kw_only=True)
+class ObjectOutsideEveryRoom(DataclassException):
+    """
+    Raised when a finding step names no room to search and the object it looks for
+    stands in none.
+    """
+
+    searched_object: HasRootBody
+    """
+    The object the step looks for.
+    """
+
+    def error_message(self) -> str:
+        return (
+            f"The object '{self.searched_object.name}' stands in no room, and the "
+            f"'find' action names none to search."
+        )
+
+    def suggest_correction(self) -> str:
+        return (
+            "Make the command generator name the room to search in the 'find' action, "
+            "or put the object into a room."
+        )
+
+
 @dataclass
 class NoPersonFound(DataclassException):
     """
