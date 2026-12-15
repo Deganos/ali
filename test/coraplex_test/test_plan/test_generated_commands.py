@@ -81,9 +81,11 @@ from semantic_digital_twin.robots.robot_parts import AbstractRobot
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Apple,
     Bedroom,
+    CounterTop,
     Floor,
     Human,
     Kitchen,
+    KitchenIsland,
     LivingRoom,
     Milk,
     Room,
@@ -1226,7 +1228,6 @@ def kitchen_environment_with_an_apple() -> World:
     [
         (LivingRoom, "desk"),
         (LivingRoom, "coffee_table"),
-        (Kitchen, "sideboard"),
         (Kitchen, "counter_top"),
     ],
 )
@@ -1255,6 +1256,186 @@ def test_free_pose_in_a_room_lies_on_the_surface_nearest_to_the_robot(
     )
 
     assert free_pose.reference_frame == surface.supporting_surface
+
+
+def test_free_pose_in_a_room_avoids_the_kitchen_island_nearest_to_the_robot(
+    kitchen_environment_with_an_apple: World,
+) -> None:
+    """
+    An object is put down on another counter top in the room rather than on the counter
+    top of a kitchen island, even when the robot stands nearest to the island.
+    """
+    world = kitchen_environment_with_an_apple
+    [kitchen_island] = world.get_semantic_annotations_by_type(KitchenIsland)
+    [other_counter_top] = [
+        counter_top
+        for counter_top in world.get_semantic_annotations_by_type(CounterTop)
+        if counter_top is not kitchen_island.counter_top
+    ]
+    island_position = kitchen_island.counter_top.root.global_pose.position
+    robot_root = add_robot_stand_in(
+        world=world,
+        name="robot",
+        world_root_T_robot=HomogeneousTransformationMatrix.from_xyz_rpy(
+            x=float(island_position.x), y=float(island_position.y) - 1.0
+        ),
+    )
+
+    free_pose = FreeSpaceFinder(world=world).pose_on_free_top_in_room(
+        room_type=Kitchen,
+        placed_object=world.get_semantic_annotation_by_name("apple"),
+        robot_root=robot_root,
+    )
+
+    assert free_pose.reference_frame == other_counter_top.supporting_surface
+
+
+def test_free_pose_keeps_clear_of_an_object_standing_on_the_surface(
+    kitchen_environment_with_an_apple: World,
+) -> None:
+    """
+    An object is not put down where another object already stands on the surface, even
+    one that was never added to the surface's objects.
+    """
+    world = kitchen_environment_with_an_apple
+    [kitchen_island] = world.get_semantic_annotations_by_type(KitchenIsland)
+    [counter_top] = [
+        counter_top
+        for counter_top in world.get_semantic_annotations_by_type(CounterTop)
+        if counter_top is not kitchen_island.counter_top
+    ]
+    apple = world.get_semantic_annotation_by_name("apple")
+    robot_position = Point3(reference_frame=world.root)
+    finder = FreeSpaceFinder(world=world)
+    world_P_first_choice = world.transform(
+        finder.pose_on_first_free_surface(
+            surfaces=[counter_top], placed_object=apple, robot_position=robot_position
+        ),
+        world.root,
+    ).position
+    surface_top = counter_top.root.collision.as_bounding_box_collection_in_frame(
+        world.root
+    ).bounding_box()
+    with world.modify_world():
+        milk = Milk.create_with_new_body_in_world(
+            world=world,
+            name="milk_on_the_first_choice",
+            world_root_T_self=HomogeneousTransformationMatrix.from_xyz_rpy(
+                x=float(world_P_first_choice.x),
+                y=float(world_P_first_choice.y),
+                z=surface_top.max_z + 0.1,
+            ),
+            scale=Scale(0.1, 0.1, 0.2),
+        )
+
+    free_pose = finder.pose_on_first_free_surface(
+        surfaces=[counter_top], placed_object=apple, robot_position=robot_position
+    )
+
+    milk_box = milk.root.collision.as_bounding_box_collection_in_frame(
+        world.root
+    ).bounding_box()
+    apple_radius = apple.root.combined_mesh.extents[:2].max() / 2
+    world_P_free = world.transform(free_pose, world.root).position
+    assert not milk_box.bloat(x_amount=apple_radius, y_amount=apple_radius).contains(
+        Point3(
+            x=float(world_P_free.x),
+            y=float(world_P_free.y),
+            z=float(milk_box.center.z),
+            reference_frame=world.root,
+        )
+    )
+
+
+def test_free_pose_is_not_behind_an_object_seen_from_the_robot(
+    kitchen_environment_with_an_apple: World,
+) -> None:
+    """
+    An object is not put down behind another object standing between it and the edge of
+    the surface facing the robot, where the robot would have to reach past that object.
+    """
+    world = kitchen_environment_with_an_apple
+    [kitchen_island] = world.get_semantic_annotations_by_type(KitchenIsland)
+    [counter_top] = [
+        counter_top
+        for counter_top in world.get_semantic_annotations_by_type(CounterTop)
+        if counter_top is not kitchen_island.counter_top
+    ]
+    apple = world.get_semantic_annotation_by_name("apple")
+    robot_position = Point3(reference_frame=world.root)
+    finder = FreeSpaceFinder(world=world)
+    finder.pose_on_first_free_surface(
+        surfaces=[counter_top], placed_object=apple, robot_position=robot_position
+    )
+    surface_frame = counter_top.supporting_surface
+    placeable_area = finder.placeable_area(surface=counter_top, placed_object=apple)
+    edge_middle = finder.middle_of_edge_facing(
+        area=placeable_area, position=robot_position
+    )
+    faces_along_x = not numpy.isclose(
+        float(edge_middle.x), float(placeable_area.center.x)
+    )
+    blocker_length = 1.4
+    with world.modify_world():
+        blocker = Milk.create_with_new_body_in_world(
+            world=world,
+            name="row_of_cartons_along_the_edge",
+            world_root_T_self=world.compute_forward_kinematics(
+                world.root, surface_frame
+            )
+            @ HomogeneousTransformationMatrix.from_xyz_rpy(
+                x=float(edge_middle.x), y=float(edge_middle.y), z=0.1025
+            ),
+            scale=(
+                Scale(0.1, blocker_length, 0.2)
+                if faces_along_x
+                else Scale(blocker_length, 0.1, 0.2)
+            ),
+        )
+
+    free_pose = finder.pose_on_first_free_surface(
+        surfaces=[counter_top], placed_object=apple, robot_position=robot_position
+    )
+
+    surface_P_free = world.transform(free_pose, surface_frame).position
+    surface_P_blocker = world.transform(
+        Point3(reference_frame=blocker.root), surface_frame
+    )
+    along_edge_offset = (
+        float(surface_P_free.y) - float(surface_P_blocker.y)
+        if faces_along_x
+        else float(surface_P_free.x) - float(surface_P_blocker.x)
+    )
+    apple_radius = apple.root.combined_mesh.extents[:2].max() / 2
+    assert abs(along_edge_offset) >= blocker_length / 2 + apple_radius
+
+
+def test_free_pose_lies_on_the_kitchen_island_if_no_other_surface_has_space(
+    kitchen_environment_with_an_apple: World,
+) -> None:
+    """
+    An object too wide for every other counter top is still put down on the counter top
+    of a kitchen island.
+    """
+    world = kitchen_environment_with_an_apple
+    [kitchen_island] = world.get_semantic_annotations_by_type(KitchenIsland)
+    with world.modify_world():
+        wide_box = Apple.create_with_new_body_in_world(
+            world=world,
+            name="wide_box",
+            world_root_T_self=HomogeneousTransformationMatrix.from_xyz_rpy(
+                x=-30.0, y=-30.0
+            ),
+            scale=Scale(0.5, 0.5, 0.1),
+        )
+
+    free_pose = FreeSpaceFinder(world=world).pose_on_first_free_surface(
+        surfaces=world.get_semantic_annotations_by_type(CounterTop),
+        placed_object=wide_box,
+        robot_position=Point3(reference_frame=world.root),
+    )
+
+    assert free_pose.reference_frame == kitchen_island.counter_top.supporting_surface
 
 
 def test_free_pose_on_a_table_in_the_room_lies_in_the_room(

@@ -60,7 +60,7 @@ from krrood_spatial_math.spatial_types import (
     Pose,
     Pose2D,
 )
-from semantic_digital_twin.reasoning.predicates import OverFloorPlan
+from semantic_digital_twin.reasoning.predicates import OverFloorPlan, SupportedBy
 from semantic_digital_twin.reasoning.queries import (
     closest_object_in_a_room,
     find_free_space_in_room,
@@ -70,11 +70,13 @@ from semantic_digital_twin.reasoning.queries import (
 )
 from semantic_digital_twin.semantic_annotations.mixins import (
     IsGraspable,
+    HasCounterTop,
     HasRootBody,
     HasSupportingSurface,
 )
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     CounterTop,
+    KitchenIsland,
     Room,
     Floor,
     Human,
@@ -248,6 +250,18 @@ class FreeSpaceFinder:
     the surface's edge.
     """
 
+    object_margin: float = 0.05
+    """
+    The gap, in meters, an object put down on a surface keeps between its footprint and
+    those of the objects already standing there.
+    """
+
+    furniture_types_placed_on_last: tuple[type[HasCounterTop], ...] = (KitchenIsland,)
+    """
+    The furniture whose counter top an object is put down on only if no other surface
+    has space for it.
+    """
+
     def standing_pose(self, location: SemanticAnnotation) -> Pose:
         """
         :param location: The place the robot is to stand at.
@@ -291,7 +305,8 @@ class FreeSpaceFinder:
             is put down on.
         :return: Where to put the object down: on the table or counter top in a room
             nearest to the robot that has space, on the first free surface of the named
-            kind, or else on the spot next to the place.
+            kind, either as :meth:`pose_on_first_free_surface` prefers them, or else on
+            the spot next to the place.
         :raises NoFreeTopInRoom: If no table or counter top in the named room has space.
         :raises NoFreeSurface: If no surface of the named kind has space.
         """
@@ -326,7 +341,7 @@ class FreeSpaceFinder:
             :meth:`pose_on_first_free_surface`.
         :return: A pose on the table or counter top in the room nearest to
             ``robot_root`` where the object fits, as :meth:`pose_on_first_free_surface`
-            samples it.
+            prefers and samples them.
         :raises NoFreeTopInRoom: If no table or counter top in the room has space for
             the object.
         """
@@ -352,12 +367,25 @@ class FreeSpaceFinder:
         :param surfaces: The surfaces to put the object down on, in order of preference.
         :param placed_object: The object to put down.
         :param robot_position: Where the robot is.
-        :return: Of the sampled poses where ``placed_object`` fits without touching other
-            objects and keeps :attr:`edge_margin` from the edge, the one closest to the
-            middle of the edge facing ``robot_position``, on the first of ``surfaces``
-            that has one; ``None`` if none has.
+        :return: Of the sampled poses where ``placed_object`` keeps :attr:`object_margin`
+            from the objects standing there, is not behind one of them and keeps
+            :attr:`edge_margin` from the edge, the one closest to the middle of the edge
+            facing ``robot_position``, on the first of ``surfaces``
+            that has one, trying the counter tops of
+            :attr:`furniture_types_placed_on_last` after the others; ``None`` if none
+            has.
         """
-        for surface in surfaces:
+        counter_tops_placed_on_last = [
+            annotation.counter_top
+            for annotation in self.world.semantic_annotations
+            if isinstance(annotation, self.furniture_types_placed_on_last)
+        ]
+        for surface in sorted(
+            surfaces,
+            key=lambda surface: any(
+                surface is counter_top for counter_top in counter_tops_placed_on_last
+            ),
+        ):
             sampled_points = surface.sample_points_from_surface(
                 body_to_sample_for=placed_object
             )
@@ -366,18 +394,25 @@ class FreeSpaceFinder:
             placeable_area = self.placeable_area(
                 surface=surface, placed_object=placed_object
             )
+            edge_middle = self.middle_of_edge_facing(
+                area=placeable_area, position=robot_position
+            )
+            blocked_areas = self.blocked_areas(
+                surface=surface,
+                placed_object=placed_object,
+                placeable_area=placeable_area,
+                edge_middle=edge_middle,
+            )
             free_points = [
-                point for point in sampled_points if placeable_area.contains(point)
+                point
+                for point in sampled_points
+                if placeable_area.contains(point)
+                and not any(area.contains(point) for area in blocked_areas)
             ]
             if not free_points:
                 continue
             surface_frame = free_points[0].reference_frame
-            surface_P_edge_middle = self.world.transform(
-                self.middle_of_edge_facing(
-                    area=placeable_area, position=robot_position
-                ),
-                surface_frame,
-            )
+            surface_P_edge_middle = self.world.transform(edge_middle, surface_frame)
             closest_point = min(
                 free_points,
                 key=lambda free_point: numpy.linalg.norm(
@@ -405,6 +440,78 @@ class FreeSpaceFinder:
         return surface_area.bounding_box().bloat(
             x_amount=-clearance, y_amount=-clearance, z_amount=object_extents[2]
         )
+
+    def blocked_areas(
+        self,
+        *,
+        surface: HasSupportingSurface,
+        placed_object: HasRootBody,
+        placeable_area: VolumetricBoundingBox,
+        edge_middle: Point3,
+    ) -> list[VolumetricBoundingBox]:
+        """
+        :param surface: The surface to put ``placed_object`` down on.
+        :param placed_object: The object to put down.
+        :param placeable_area: Where the center of ``placed_object`` may lie on
+            ``surface``, see :meth:`placeable_area`.
+        :param edge_middle: The middle of the edge of ``placeable_area`` the robot
+            reaches over, see :meth:`middle_of_edge_facing`.
+        :return: For each other graspable object resting on ``surface``, where the
+            center of ``placed_object`` may not lie: closer than :attr:`object_margin`
+            to that object, or behind it as seen from the edge of ``edge_middle``, in
+            the frame of the supporting surface.
+        """
+        object_extents = placed_object.root.combined_mesh.extents
+        clearance = object_extents[:2].max() / 2 + self.object_margin
+        surface_P_center = self.world.transform(
+            placeable_area.center, surface.supporting_surface
+        )
+        surface_P_edge_middle = self.world.transform(
+            edge_middle, surface.supporting_surface
+        )
+        center_x, center_y = float(surface_P_center.x), float(surface_P_center.y)
+        reaches_along_x = not numpy.isclose(float(surface_P_edge_middle.x), center_x)
+        reaches_along_y = not reaches_along_x
+        far_edge_x = 2 * center_x - float(surface_P_edge_middle.x)
+        far_edge_y = 2 * center_y - float(surface_P_edge_middle.y)
+        blocked_areas = []
+        for resting_object in self.world.get_semantic_annotations_by_type(IsGraspable):
+            if (
+                resting_object is placed_object
+                or not SupportedBy(
+                    supported=resting_object.root, supporting=surface.root
+                )()
+            ):
+                continue
+            footprint = (
+                resting_object.root.collision.as_bounding_box_collection_in_frame(
+                    surface.supporting_surface
+                )
+                .bounding_box()
+                .bloat(
+                    x_amount=clearance, y_amount=clearance, z_amount=object_extents[2]
+                )
+            )
+            blocked_areas.append(
+                VolumetricBoundingBox(
+                    min_x=min(footprint.min_x, far_edge_x)
+                    if reaches_along_x
+                    else footprint.min_x,
+                    min_y=min(footprint.min_y, far_edge_y)
+                    if reaches_along_y
+                    else footprint.min_y,
+                    min_z=footprint.min_z,
+                    max_x=max(footprint.max_x, far_edge_x)
+                    if reaches_along_x
+                    else footprint.max_x,
+                    max_y=max(footprint.max_y, far_edge_y)
+                    if reaches_along_y
+                    else footprint.max_y,
+                    max_z=footprint.max_z,
+                    origin=footprint.origin,
+                )
+            )
+        return blocked_areas
 
     def middle_of_edge_facing(
         self, *, area: VolumetricBoundingBox, position: Point3

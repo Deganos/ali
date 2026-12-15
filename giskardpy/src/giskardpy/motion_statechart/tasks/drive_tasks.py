@@ -33,6 +33,7 @@ from giskardpy.motion_statechart.mixins import (
     HasCruiseAngularVelocityParameter,
     HasCruiseVelocityParameter,
     HasGoalPoseParameter,
+    HasPositionThresholdParameter,
     HasThresholdParameter,
     HasWeightParameter,
 )
@@ -152,10 +153,8 @@ class DrivenBaseTaskFromStart(DrivenBaseTask, ABC):
 
 @dataclass(eq=False, repr=False, kw_only=True)
 class BasePosition(DrivenBaseTask, HasCruiseVelocityParameter):
-    """
-    Drives the base along the floor to below the position of :attr:`goal_pose`, with an
-    error in meters.
-    """
+    """Drives the base along the floor to below the position of
+    :attr:`goal_pose`, with an error in meters."""
 
     def build_artifacts(self) -> MotionNodeArtifacts:
         """
@@ -233,21 +232,32 @@ class BaseOrientation(DrivenBaseRotation):
 
 
 @dataclass(eq=False, repr=False, kw_only=True)
-class BaseHeading(DrivenBaseRotation):
+class BaseHeading(DrivenBaseRotation, HasPositionThresholdParameter):
     """
     Turns the front of the base towards the position of :attr:`goal_pose`, from wherever
     the base is.
+
+    A viewpoint within :attr:`position_threshold` of that position along the floor,
+    where the way towards it is undefined, keeps the heading the base has.
     """
 
     def parent_R_goal(
         self, *, parent_T_base: HomogeneousTransformationMatrix
     ) -> RotationMatrix:
-        parent_V_base_to_goal = self.parent_T_goal.position - self.parent_P_viewpoint(
-            parent_T_base=parent_T_base
+        parent_V_viewpoint_to_goal = (
+            self.parent_T_goal.position
+            - self.parent_P_viewpoint(parent_T_base=parent_T_base)
         )
-        parent_V_base_to_goal.scale(1)
+        parent_V_viewpoint_to_goal.z = 0
+        parent_V_heading = sm.if_less_eq(
+            parent_V_viewpoint_to_goal.norm(),
+            self.position_threshold,
+            parent_T_base.rotation_matrix.x_vector(),
+            parent_V_viewpoint_to_goal,
+        )
+        parent_V_heading.scale(1)
         return RotationMatrix.from_vectors(
-            x=parent_V_base_to_goal,
+            x=parent_V_heading,
             z=Vector3.Z(reference_frame=self.drive_parent),
             reference_frame=self.drive_parent,
         )
@@ -553,7 +563,11 @@ class TravelFacingBaseGoal(DrivenBaseGoal, ABC):
 
     def _create_motion(self, *, task_parameters: dict[str, Any]) -> None:
         steps = [
-            BaseTurnTowardsGoalPosition(name=f"{self.name}/step1", **task_parameters),
+            BaseTurnTowardsGoalPosition(
+                name=f"{self.name}/step1",
+                position_threshold=self.threshold,
+                **task_parameters,
+            ),
             Parallel(
                 name=f"{self.name}/step2",
                 nodes=self.create_driving_tasks(task_parameters=task_parameters),
@@ -588,7 +602,11 @@ class DifferentialDriveBaseGoal(TravelFacingBaseGoal):
     ) -> list[DrivenBaseTask]:
         return [
             BasePosition(name=f"{self.name}/step2/position", **task_parameters),
-            BaseHeading(name=f"{self.name}/step2/heading", **task_parameters),
+            BaseHeading(
+                name=f"{self.name}/step2/heading",
+                position_threshold=self.threshold,
+                **task_parameters,
+            ),
         ]
 
 
@@ -607,6 +625,8 @@ class StraightLineBaseGoal(TravelFacingBaseGoal):
                 name=f"{self.name}/step2/position", **task_parameters
             ),
             BaseTurnTowardsGoalPosition(
-                name=f"{self.name}/step2/heading", **task_parameters
+                name=f"{self.name}/step2/heading",
+                position_threshold=self.threshold,
+                **task_parameters,
             ),
         ]

@@ -204,7 +204,7 @@ class SceneFile(PathEnumeration):
     BOWL = OBJECTS / "bowl.stl"
     """The mesh of the bowl."""
 
-    CUP = OBJECTS / "jeroen_cup.stl"
+    CUP = OBJECTS / "jeroen_cup_centered.stl"
     """The mesh of the cup."""
 
     SPOON = OBJECTS / "spoon.stl"
@@ -1005,11 +1005,11 @@ class InstructionPointDemonstration(GeneratedCommandDemonstration):
 
 
 def main(
-    uses_real_robot: bool = True,
+    uses_real_robot: bool = False,
     headless: bool = False,
     perceives: bool = True,
     instruction: str | None = None,
-    plan_model_path: Path = Path("/home/suturo/Downloads/plan-q4.gguf"),
+    plan_model_path: Path = Path("/home/hanna/SUTURO_Master/nlp_llm/plan-q4.gguf"), # /home/hanna/SUTURO_Master/nlp_llm/ # /home/suturo/Downloads
     listening_timeout: float = 30.0,
 ) -> World:
     """Run the demonstration, in which the robot receives its instruction at the
