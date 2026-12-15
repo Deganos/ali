@@ -19,4 +19,4 @@ def test_plans_write_back_the_json_they_were_read_from() -> None:
     """
     payload = json.loads(ModelOutputFile.TWO_PLANS.read_text())
 
-    assert InstructionPlans.from_json(payload).to_json() == payload
+    assert InstructionPlans.from_json(payload=payload).to_json() == payload
