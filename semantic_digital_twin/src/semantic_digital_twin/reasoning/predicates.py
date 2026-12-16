@@ -10,7 +10,9 @@ from dataclasses import dataclass
 
 import numpy as np
 import trimesh.boolean
+from trimesh.bounds import corners as bounding_box_corners
 from trimesh.collision import CollisionManager
+from trimesh.transformations import transform_points
 from typing_extensions import TYPE_CHECKING, Iterable, Any
 
 from krrood.entity_query_language.predicate import (
@@ -707,19 +709,43 @@ class PlaceIsOccupied(Predicate):
             if body in ignored:
                 continue
 
-            mesh_local = getattr(body.collision, "combined_mesh", None)
-            if mesh_local is None or getattr(mesh_local, "is_empty", False):
+            mesh_local = body.collision.combined_mesh
+            if mesh_local.is_empty:
+                continue
+
+            world_T_body = body.global_pose.to_np()
+            if not self._bounding_boxes_overlap(
+                mesh=mesh_local,
+                world_T_mesh=world_T_body,
+                world_bounds=region_mesh.bounds,
+            ):
                 continue
 
             # Transform body mesh into world frame
             body_mesh = mesh_local.copy()
-            body_mesh.apply_transform(body.global_pose.to_np())
+            body_mesh.apply_transform(world_T_body)
 
             # Early exit on first collision
             if cm.in_collision_single(body_mesh):
                 return True
 
         return False
+
+    @staticmethod
+    def _bounding_boxes_overlap(
+        *, mesh: trimesh.Trimesh, world_T_mesh: np.ndarray, world_bounds: np.ndarray
+    ) -> bool:
+        """
+        :param mesh: A mesh in its own frame.
+        :param world_T_mesh: Where the mesh stands.
+        :param world_bounds: The lowest and highest corner of a box along the world axes.
+        :return: Whether the box around the placed mesh reaches that box.
+        """
+        corners = transform_points(bounding_box_corners(mesh.bounds), world_T_mesh)
+        return bool(
+            np.all(corners.min(axis=0) <= world_bounds[1])
+            and np.all(corners.max(axis=0) >= world_bounds[0])
+        )
 
     @classmethod
     def _verbalization_fragment_(

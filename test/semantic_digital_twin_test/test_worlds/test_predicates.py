@@ -1,3 +1,7 @@
+"""
+Tests for the predicates that relate bodies, regions and poses of a world.
+"""
+
 from __future__ import annotations
 
 # %% Imports
@@ -7,11 +11,14 @@ from dataclasses import dataclass, fields
 from uuid import UUID
 
 import numpy as np
+import pytest
 import trimesh
+from trimesh.collision import CollisionManager
 
 from semantic_digital_twin.datastructures.camera_model import FieldOfViewCameraModel
 from semantic_digital_twin.datastructures.field_of_view import FieldOfView
 from semantic_digital_twin.datastructures.joint_state import JointState
+from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
 from semantic_digital_twin.reasoning.predicates import (
     Above,
     Below,
@@ -46,7 +53,7 @@ from semantic_digital_twin.reasoning.robot_predicates import (
 )
 from semantic_digital_twin.robots.robot_parts import Camera, EndEffector, TCamera
 from semantic_digital_twin.robots.pr2 import PR2
-from krrood_spatial_math.spatial_types import Pose
+from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix, Pose
 from semantic_digital_twin.testing import *
 from semantic_digital_twin.world import World
 from semantic_digital_twin.world_description.connections import (
@@ -574,6 +581,82 @@ def test_region_is_occupied(pr2_world_state_reset) -> None:
         world=pr2_world_state_reset,
         allowed_bodies=view.bodies_with_collision,
     )()
+
+
+def world_with_a_long_beam(*, beam_yaw: float) -> World:
+    """
+    :param beam_yaw: The direction the beam points in.
+    :return: A world whose only body is a beam reaching 3 m from the origin.
+    """
+    world = World()
+    with world.modify_world():
+        root = Body(name=PrefixedName("root"))
+        world.add_body(root)
+        beam = Body(name=PrefixedName("beam"))
+        shape = Box(
+            origin=HomogeneousTransformationMatrix.from_xyz_rpy(
+                x=1.5, reference_frame=beam
+            ),
+            scale=Scale(3.0, 0.1, 0.1),
+        )
+        beam.collision = ShapeCollection([shape], reference_frame=beam)
+        world.add_connection(
+            FixedConnection(
+                parent=root,
+                child=beam,
+                parent_T_connection_expression=HomogeneousTransformationMatrix.from_xyz_rpy(
+                    yaw=beam_yaw
+                ),
+            )
+        )
+    return world
+
+
+@pytest.mark.parametrize(
+    "beam_yaw, x, y, z, is_occupied, detailed_checks",
+    [
+        pytest.param(0.0, 3.0, 0.0, 0.0, True, 1, id="far-end-of-the-beam"),
+        pytest.param(0.0, 0.0, 5.0, 0.0, False, 0, id="beside-the-beam"),
+        pytest.param(0.0, 1.5, 0.0, 2.0, False, 0, id="above-the-beam"),
+        pytest.param(np.pi / 2, 0.0, 3.0, 0.0, True, 1, id="end-of-the-turned-beam"),
+        pytest.param(np.pi / 2, 3.0, 0.0, 0.0, False, 0, id="where-it-pointed-before"),
+    ],
+)
+def test_only_bodies_near_a_place_are_checked_in_detail(
+    monkeypatch: pytest.MonkeyPatch,
+    beam_yaw: float,
+    x: float,
+    y: float,
+    z: float,
+    is_occupied: bool,
+    detailed_checks: int,
+) -> None:
+    """
+    The far end of a long body occupies a place its origin is far from, and a body that
+    cannot reach the place is not compared with it shape by shape.
+    """
+    world = world_with_a_long_beam(beam_yaw=beam_yaw)
+    checked_meshes = []
+    detailed_check = CollisionManager.in_collision_single
+
+    def recording_check(manager, mesh, *arguments, **keyword_arguments):
+        """
+        Note the mesh compared shape by shape, then compare it.
+        """
+        checked_meshes.append(mesh)
+        return detailed_check(manager, mesh, *arguments, **keyword_arguments)
+
+    monkeypatch.setattr(CollisionManager, "in_collision_single", recording_check)
+    place = PlaceIsOccupied(
+        box=VolumetricBoundingBox(
+            -0.25, -0.25, -0.25, 0.25, 0.25, 0.25, HomogeneousTransformationMatrix()
+        ),
+        pose=Pose.from_xyz_rpy(x, y, z, reference_frame=world.root),
+        world=world,
+    )
+
+    assert place() == is_occupied
+    assert len(checked_meshes) == detailed_checks
 
 
 def test_is_pose_free_for_robot(pr2_apartment_state_reset) -> None:
