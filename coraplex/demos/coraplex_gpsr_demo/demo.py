@@ -41,6 +41,8 @@ from coraplex.demonstrations import RobotDemonstration
 from coraplex.perception import RoboKudoQuery
 from coraplex.plans.context_extensions import RobotAccess
 from coraplex.plans.executors import (
+    DriveFacingTheWayToTheGoal,
+    ForwardDrivingPlanExecutor,
     PhysicallySimulatedPlanExecutor,
     PlanExecutor,
     RealRobotPlanExecutor,
@@ -197,8 +199,8 @@ class SceneFile(PathEnumeration):
     OBJECTS = Path(coraplex.__file__).resolve().parents[2] / "resources" / "objects"
     """The directory of the object models."""
 
-    MILK = OBJECTS / "milk.stl"
-    """The mesh of the milk carton."""
+    MILK = OBJECTS / "milk_carton.glb"
+    """The textured mesh of the milk carton."""
 
     CEREAL = OBJECTS / "breakfast_cereal.stl"
     """The mesh of the cereal box."""
@@ -291,11 +293,12 @@ class OncePerCallSyncedMujocoSim(MujocoSim):
         self.synchronizer.sync_rate_hz = previous_sync_rate
 
 
-@dataclass
-class PhysicallySimulatedGraspingPlanExecutor(PhysicallySimulatedPlanExecutor):
+@dataclass(kw_only=True)
+class PhysicallySimulatedGraspingPlanExecutor(ForwardDrivingPlanExecutor):
     """
-    A physically simulated executor that still counts the robot as at rest while its
-    fingers press on an object they hold by friction.
+    A physically simulated executor whose base drives facing the way it goes, and which
+    still counts the robot as at rest while its fingers press on an object they hold by
+    friction.
     """
 
     speed_at_rest: float = field(default=0.05, kw_only=True)
@@ -315,6 +318,27 @@ class PhysicallySimulatedGraspingPlanExecutor(PhysicallySimulatedPlanExecutor):
             if isinstance(extension, MotionControl):
                 extension.speed_at_rest = self.speed_at_rest
         return extensions
+
+
+# %% Real robot
+
+
+@dataclass(kw_only=True)
+class ForwardDrivingRealRobotPlanExecutor(RealRobotPlanExecutor):
+    """
+    Performs plans on the real robot with a base that drives facing the way it goes.
+    """
+
+    def __post_init__(self) -> None:
+        """
+        Add :class:`~coraplex.plans.executors.DriveFacingTheWayToTheGoal` to
+        :attr:`plan_adaptations` before the executor is set up.
+        """
+        self.plan_adaptations = [
+            *self.plan_adaptations,
+            DriveFacingTheWayToTheGoal(),
+        ]
+        super().__post_init__()
 
 
 # %% Perception
@@ -358,8 +382,8 @@ class GeneratedCommandDemonstration(RobotDemonstration):
     executor_type: type[PlanExecutor] = PhysicallySimulatedGraspingPlanExecutor
     """
     Runs the plan in MuJoCo, counting fingers that press on the milk as at rest, unless
-    it is :class:`~coraplex.plans.executors.RealRobotPlanExecutor`, which drives the real
-    HSR.
+    it is a :class:`~coraplex.plans.executors.RealRobotPlanExecutor`, which drives the
+    real HSR.
     """
 
     collision_avoidance: bool = True
@@ -1015,11 +1039,9 @@ class InstructionPointDemonstration(GeneratedCommandDemonstration):
 def main(
     uses_real_robot: bool = False,
     headless: bool = False,
-    perceives: bool = True,
-    instruction: str | None = None,
-    plan_model_path: Path = Path(
-        "/home/hanna/SUTURO_Master/nlp_llm/plan-q4.gguf"
-    ),  # /home/hanna/SUTURO_Master/nlp_llm/ # /home/suturo/Downloads
+    perceives: bool = False,
+    instruction: str | None = "Find the milk in the kitchen",
+    plan_model_path: Path = Path.home() / "Downloads" / "plan-q4.gguf",
     listening_timeout: float = 30.0,
 ) -> World:
     """Run the demonstration, in which the robot receives its instruction at the
@@ -1044,7 +1066,7 @@ def main(
         written_instruction=instruction,
         listening_timeout=listening_timeout,
         executor_type=(
-            RealRobotPlanExecutor
+            ForwardDrivingRealRobotPlanExecutor
             if uses_real_robot
             else PhysicallySimulatedGraspingPlanExecutor
         ),

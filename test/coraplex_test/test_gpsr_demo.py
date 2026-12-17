@@ -14,6 +14,7 @@ from types import ModuleType
 
 import numpy
 import pytest
+from trimesh.visual.texture import TextureVisuals
 from typing_extensions import Iterator
 
 from coraplex.demonstrations import RobotDemonstration
@@ -24,6 +25,7 @@ from coraplex.plans.executors import RealRobotPlanExecutor
 from coraplex.plans.plan_transformation import PlanRewriting
 from coraplex.robot_plans.actions.composite.exceptions import NoFreeSpotInFrontOfPerson
 from coraplex.robot_plans.actions.composite.searching import FindPersonAction
+from coraplex.robot_plans.actions.core.navigation import NavigateAction
 from coraplex.robot_plans.generated_commands import (
     ActionType,
     GeneratedCommand,
@@ -32,7 +34,10 @@ from coraplex.robot_plans.generated_commands import (
     WorldReferenceResolver,
 )
 from coraplex.robot_plans.plan_transformations import DetectWithRoboKudo
+from cramph.composites import Sequence
 from cramph.context import StatechartContext
+from cramph.statechart import Statechart
+from giskardpy.motion_statechart.tasks.drive_tasks import StraightLineBaseGoal
 from krrood.adapters.json_serializer import from_json, to_json
 from robokudo.analysis_engine_process import (
     AnalysisEngineModule,
@@ -40,7 +45,7 @@ from robokudo.analysis_engine_process import (
 )
 from robokudo.io.simulated_camera import RoboKudoSimulatedPerception
 from semantic_digital_twin.adapters.multi_sim import MujocoSim
-from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix
+from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix, Pose2D
 from semantic_digital_twin.collision_checking.gripped_object_rules import (
     AllowCollisionWithGrippedObjects,
 )
@@ -257,6 +262,19 @@ def test_milk_stands_at_the_front_edge_of_the_counter_top(
         pytest.approx(milk_box.min_y),
         pytest.approx(milk_box.max_y),
     )
+
+
+def test_milk_is_drawn_with_the_print_of_a_carton(
+    gpsr_demo: ModuleType,
+    demonstration_world: World,
+) -> None:
+    """
+    The milk is drawn with a texture, so that a camera sees a printed carton that the
+    perception can tell from the other objects, not a plain block.
+    """
+    milk = demonstration_world.get_body_by_name(gpsr_demo.SceneName.MILK)
+
+    assert [type(shape.mesh.visual) for shape in milk.visual.shapes] == [TextureVisuals]
 
 
 def test_person_stands_with_their_back_at_the_distance_from_the_window_sill(
@@ -745,27 +763,97 @@ def test_perceiving_lets_the_plan_detect_what_it_searches_for_with_robokudo(
     ] == [DetectWithRoboKudo]
 
 
-def test_perceiving_starts_the_engine_that_detects_humans_and_objects(
+@pytest.fixture
+def started_demonstrations(
     gpsr_demo: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> list[RobotDemonstration]:
+    """
+    The demonstrations the entry point of the GPSR demonstration starts, recorded
+    instead of run.
+    """
+    started = []
+    monkeypatch.setattr(
+        gpsr_demo.InstructionPointDemonstration,
+        "run",
+        lambda demonstration: started.append(demonstration),
+    )
+    return started
+
+
+def test_perceiving_starts_the_engine_that_detects_humans_and_objects(
+    gpsr_demo: ModuleType, started_demonstrations: list[RobotDemonstration]
 ) -> None:
     """
     One RoboKudo answers the plan, so the demonstration starts the engine that detects
     both the persons the plan finds and the objects it searches for.
     """
-    run_demonstrations = []
-    monkeypatch.setattr(
-        gpsr_demo.InstructionPointDemonstration,
-        "run",
-        lambda demonstration: run_demonstrations.append(demonstration),
-    )
-
     gpsr_demo.main(uses_real_robot=True, perceives=True, instruction="")
 
-    [demonstration] = run_demonstrations
+    [demonstration] = started_demonstrations
     assert (
         demonstration.analysis_engine.analysis_engine
         == AnalysisEngineModule.HUMAN_AND_OBJECT_DETECTION
     )
+
+
+def test_started_without_options_the_demonstration_simulates_without_perception(
+    gpsr_demo: ModuleType, started_demonstrations: list[RobotDemonstration]
+) -> None:
+    """
+    Started without options, the demonstration runs in MuJoCo and finds everything from
+    the world model, so that it runs on a computer without the robot.
+    """
+    gpsr_demo.main()
+
+    [demonstration] = started_demonstrations
+    assert (
+        demonstration.executor_type is gpsr_demo.PhysicallySimulatedGraspingPlanExecutor
+    )
+    assert demonstration.analysis_engine is None
+
+
+def test_started_without_options_the_demonstration_is_given_its_command(
+    gpsr_demo: ModuleType, started_demonstrations: list[RobotDemonstration]
+) -> None:
+    """
+    Started without options, the demonstration receives a written command instead of
+    listening for one through the microphone.
+    """
+    gpsr_demo.main()
+
+    [demonstration] = started_demonstrations
+    assert demonstration.written_instruction is not None
+
+
+@pytest.mark.parametrize("uses_real_robot", [False, True])
+def test_the_robot_drives_facing_the_way_it_goes(
+    gpsr_demo: ModuleType,
+    started_demonstrations: list[RobotDemonstration],
+    fresh_demonstration_world: World,
+    uses_real_robot: bool,
+) -> None:
+    """
+    In simulation as on the real robot, the base turns towards where it drives, so that
+    the camera looks there instead of the robot moving sideways or backwards.
+    """
+    gpsr_demo.main(uses_real_robot=uses_real_robot)
+    [demonstration] = started_demonstrations
+    if not uses_real_robot:
+        demonstration.simulation = demonstration.build_simulation(
+            fresh_demonstration_world
+        )
+    executor = demonstration.create_executor(fresh_demonstration_world)
+    drive = NavigateAction(
+        planar_goal_pose=Pose2D.from_xy_yaw(
+            x=1.0, y=1.0, reference_frame=fresh_demonstration_world.root
+        )
+    )
+    statechart = Statechart(context=executor.context)
+    statechart.add_node(node=Sequence(nodes=[drive]))
+
+    executor.prepare(statechart)
+
+    assert drive.base_goal_type is StraightLineBaseGoal
 
 
 def test_tearing_down_a_real_robot_run_stops_the_analysis_engine(
